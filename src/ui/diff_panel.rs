@@ -1,0 +1,1222 @@
+use std::collections::HashSet;
+
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    div, point, prelude::*, px,
+};
+
+use crate::git::types::{DiffLineKind, DiffOptions, DiffResult};
+use crate::ui::app_view::{DragTarget, InlineInputTarget, MyGitApp};
+use crate::ui::syntax::highlight_line;
+use crate::ui::text_input::{TextField, render_search_icon, render_text_field_content};
+use crate::ui::theme::Theme;
+
+/// Editable staging context when rendering a diff inside `Local Changes`.
+#[derive(Clone)]
+pub enum DiffActionMode {
+    ReadOnly,
+    WorkingUnstaged { file_path: String },
+    WorkingStaged { file_path: String },
+}
+
+/// View-only snapshot of Diff `Ctrl+F` search bar state.
+pub struct DiffSearchView<'a> {
+    pub open: bool,
+    pub query: &'a TextField,
+    pub focused: bool,
+    pub active_match: Option<(usize, usize)>,
+    pub match_count: usize,
+    pub current_idx: usize,
+}
+
+/// Continuous code-editor style Diff panel:
+/// - True monospace font (`Theme::mono_font()`)
+/// - Non-wrapping 56px line number gutter
+/// - Seamless continuous code lines + drag-to-select & copy
+/// - Diff `Ctrl+F` search bar + Hunk `↑`/`↓` jump navigation
+/// - Visible draggable right-edge scrollbar via `ScrollHandle`
+#[allow(clippy::too_many_arguments)]
+pub fn render_diff_panel(
+    diff: Option<&DiffResult>,
+    split_mode: bool,
+    diff_opts: DiffOptions,
+    search: DiffSearchView<'_>,
+    mode: DiffActionMode,
+    selected_lines: &HashSet<(usize, usize)>,
+    scroll_handle: &ScrollHandle,
+    header_extra: Option<String>,
+    empty_label: &str,
+    cx: &mut Context<MyGitApp>,
+) -> AnyElement {
+    let Some(diff) = diff else {
+        return div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .text_color(Theme::text_muted())
+            .child(SharedString::from(empty_label.to_string()))
+            .into_any_element();
+    };
+
+    match diff {
+        DiffResult::Directory { path, hint } => {
+            let p_stage = path.clone();
+            let is_unstaged = matches!(mode, DiffActionMode::WorkingUnstaged { .. });
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(
+                    div()
+                        .w(px(460.0))
+                        .p(px(20.0))
+                        .rounded(px(8.0))
+                        .bg(Theme::bg_card())
+                        .border_1()
+                        .border_color(Theme::border())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Theme::text_primary())
+                                .child(SharedString::from(path.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_color(Theme::text_muted())
+                                .child(SharedString::from(hint.clone())),
+                        )
+                        .when(is_unstaged, |el| {
+                            el.child(
+                                div().flex().gap(px(8.0)).pt(px(4.0)).child(
+                                    div()
+                                        .id("diff-dir-stage")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .bg(Theme::accent())
+                                        .text_color(Theme::accent_fg())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.action_stage_file(p_stage.clone(), cx);
+                                        }))
+                                        .child("Stage"),
+                                ),
+                            )
+                        }),
+                )
+                .into_any_element()
+        }
+        DiffResult::Error { path, message } => div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .child(
+                div()
+                    .w(px(460.0))
+                    .p(px(20.0))
+                    .rounded(px(8.0))
+                    .bg(Theme::bg_card())
+                    .border_1()
+                    .border_color(Theme::error())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(Theme::error())
+                            .child(SharedString::from(format!("无法加载 Diff: {path}"))),
+                    )
+                    .child(
+                        div()
+                            .text_color(Theme::text_muted())
+                            .child(SharedString::from(message.clone())),
+                    ),
+            )
+            .into_any_element(),
+        DiffResult::TooLarge {
+            path,
+            bytes,
+            line_count,
+        } => {
+            let mb = (*bytes as f64) / (1024.0 * 1024.0);
+            let path_for_load = path.clone();
+            let path_for_stage = path.clone();
+            let mode_for_btn = mode.clone();
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(
+                    div()
+                        .w(px(440.0))
+                        .p(px(20.0))
+                        .rounded(px(8.0))
+                        .bg(Theme::bg_card())
+                        .border_1()
+                        .border_color(Theme::border())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Theme::warning())
+                                .child(format!(
+                                    "大文件渲染保护已触发 ({:.2} MB / {} 行)",
+                                    mb, line_count
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_color(Theme::text_muted())
+                                .child(SharedString::from(path.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .pt(px(4.0))
+                                .child(
+                                    div()
+                                        .id("diff-force-load-btn")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .bg(Theme::bg_sidebar())
+                                        .border_1()
+                                        .border_color(Theme::border())
+                                        .hover(|s| s.bg(Theme::bg_hover()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.force_preview_active_diff(&path_for_load, cx);
+                                        }))
+                                        .child("按块加载前 500 行"),
+                                )
+                                .when_some(
+                                    match mode_for_btn {
+                                        DiffActionMode::WorkingUnstaged { .. } => {
+                                            Some(("Stage 此文件", true))
+                                        }
+                                        DiffActionMode::WorkingStaged { .. } => {
+                                            Some(("Unstage 此文件", false))
+                                        }
+                                        DiffActionMode::ReadOnly => None,
+                                    },
+                                    |el, (label, is_stage)| {
+                                        el.child(
+                                            div()
+                                                .id("diff-large-stage-btn")
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .bg(Theme::accent())
+                                                .text_color(Theme::accent_fg())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if is_stage {
+                                                        this.action_stage_file(
+                                                            path_for_stage.clone(),
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        this.action_unstage_file(
+                                                            path_for_stage.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child(label),
+                                        )
+                                    },
+                                ),
+                        ),
+                )
+                .into_any_element()
+        }
+        DiffResult::Ready {
+            path,
+            add,
+            del,
+            is_binary,
+            truncated,
+            hunks,
+        } => {
+            let is_editable = !matches!(mode, DiffActionMode::ReadOnly);
+            let selected_count = selected_lines.len();
+
+            // Omit redundant hunk banner when ReadOnly and there's only 1 continuous hunk
+            let show_hunk_headers = is_editable || hunks.len() > 1;
+
+            let header = div()
+                .px(px(12.0))
+                .py(px(5.0))
+                .flex_shrink_0()
+                .bg(Theme::bg_card())
+                .border_b_1()
+                .border_color(Theme::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .font_family(Theme::mono_font())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(Theme::text_primary())
+                                .truncate()
+                                .child(SharedString::from(path.clone())),
+                        )
+                        .child(
+                            div()
+                                .font_family(Theme::mono_font())
+                                .text_color(Theme::success())
+                                .child(format!("+{add}")),
+                        )
+                        .child(
+                            div()
+                                .font_family(Theme::mono_font())
+                                .text_color(Theme::error())
+                                .child(format!("-{del}")),
+                        )
+                        .when(*truncated, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(Theme::warning_soft())
+                                    .text_color(Theme::warning())
+                                    .child("已截断前 500 行"),
+                            )
+                        })
+                        .when_some(header_extra, |el, extra| {
+                            el.child(
+                                div()
+                                    .text_color(Theme::text_muted())
+                                    .child(SharedString::from(extra)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .when(is_editable && selected_count > 0, |el| {
+                            let is_unstaged =
+                                matches!(mode, DiffActionMode::WorkingUnstaged { .. });
+                            let btn_text = if is_unstaged {
+                                format!("Stage {selected_count} Lines")
+                            } else {
+                                format!("Unstage {selected_count} Lines")
+                            };
+                            el.child(
+                                div()
+                                    .id("diff-stage-lines-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(Theme::accent())
+                                    .text_color(Theme::accent_fg())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.action_stage_selected_lines(is_unstaged, cx);
+                                    }))
+                                    .child(btn_text),
+                            )
+                        })
+                        .when(hunks.len() > 1, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id("diff-prev-hunk-btn")
+                                            .px(px(5.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(Theme::bg_sidebar())
+                                            .border_1()
+                                            .border_color(Theme::border())
+                                            .text_color(Theme::text_muted())
+                                            .hover(|s| {
+                                                s.bg(Theme::bg_hover())
+                                                    .text_color(Theme::text_primary())
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.jump_diff_hunk(-1, cx);
+                                            }))
+                                            .child("↑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("diff-next-hunk-btn")
+                                            .px(px(5.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(Theme::bg_sidebar())
+                                            .border_1()
+                                            .border_color(Theme::border())
+                                            .text_color(Theme::text_muted())
+                                            .hover(|s| {
+                                                s.bg(Theme::bg_hover())
+                                                    .text_color(Theme::text_primary())
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.jump_diff_hunk(1, cx);
+                                            }))
+                                            .child("↓"),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("diff-search-open-btn")
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .border_1()
+                                .cursor_pointer()
+                                .when(search.open, |s| {
+                                    s.bg(Theme::accent_soft()).border_color(Theme::accent())
+                                })
+                                .when(!search.open, |s| {
+                                    s.bg(Theme::bg_sidebar())
+                                        .border_color(Theme::border())
+                                        .hover(|h| h.bg(Theme::bg_hover()))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_diff_search(cx);
+                                }))
+                                .child(render_search_icon()),
+                        )
+                        .child(
+                            div()
+                                .id("diff-ignore-ws-btn")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .cursor_pointer()
+                                .when(diff_opts.ignore_whitespace, |s| {
+                                    s.bg(Theme::accent_soft())
+                                        .border_color(Theme::accent())
+                                        .text_color(Theme::accent())
+                                })
+                                .when(!diff_opts.ignore_whitespace, |s| {
+                                    s.bg(Theme::bg_sidebar())
+                                        .border_color(Theme::border())
+                                        .text_color(Theme::text_muted())
+                                        .hover(|h| {
+                                            h.bg(Theme::bg_hover())
+                                                .text_color(Theme::text_primary())
+                                        })
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_diff_ignore_whitespace(cx);
+                                }))
+                                .child("-w"),
+                        )
+                        .child(
+                            div()
+                                .id("diff-full-ctx-btn")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .cursor_pointer()
+                                .when(diff_opts.full_context, |s| {
+                                    s.bg(Theme::accent_soft())
+                                        .border_color(Theme::accent())
+                                        .text_color(Theme::accent())
+                                })
+                                .when(!diff_opts.full_context, |s| {
+                                    s.bg(Theme::bg_sidebar())
+                                        .border_color(Theme::border())
+                                        .text_color(Theme::text_muted())
+                                        .hover(|h| {
+                                            h.bg(Theme::bg_hover())
+                                                .text_color(Theme::text_primary())
+                                        })
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_diff_full_context(cx);
+                                }))
+                                .child("全览"),
+                        )
+                        .child(
+                            div()
+                                .id("diff-copy-btn")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(Theme::bg_sidebar())
+                                .border_1()
+                                .border_color(Theme::border())
+                                .text_color(Theme::text_muted())
+                                .hover(|s| {
+                                    s.bg(Theme::bg_hover()).text_color(Theme::text_primary())
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_active_diff_selection(cx);
+                                }))
+                                .child(if selected_count > 0 {
+                                    format!("复制 ({selected_count} 行)")
+                                } else {
+                                    "复制".to_string()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .p(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(Theme::bg_sidebar())
+                                .border_1()
+                                .border_color(Theme::border())
+                                .child(
+                                    div()
+                                        .id("diff-mode-inline")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .when(!split_mode, |s| {
+                                            s.bg(Theme::bg_card())
+                                                .text_color(Theme::text_primary())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                        })
+                                        .when(split_mode, |s| s.text_color(Theme::text_muted()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_diff_split_mode(false, cx);
+                                        }))
+                                        .child("Inline"),
+                                )
+                                .child(
+                                    div()
+                                        .id("diff-mode-split")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .when(split_mode, |s| {
+                                            s.bg(Theme::bg_card())
+                                                .text_color(Theme::text_primary())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                        })
+                                        .when(!split_mode, |s| s.text_color(Theme::text_muted()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_diff_split_mode(true, cx);
+                                        }))
+                                        .child("Split"),
+                                ),
+                        ),
+                );
+
+            let search_bar = if search.open {
+                let match_label = if search.query.as_str().trim().is_empty() {
+                    String::new()
+                } else if search.match_count == 0 {
+                    "0/0".to_string()
+                } else {
+                    format!("{}/{}", search.current_idx + 1, search.match_count)
+                };
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .bg(Theme::bg_sidebar())
+                        .border_b_1()
+                        .border_color(Theme::border())
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .id("diff-search-input")
+                                .w(px(280.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(Theme::bg_input())
+                                .border_1()
+                                .border_color(if search.focused {
+                                    Theme::accent()
+                                } else {
+                                    Theme::border()
+                                })
+                                .overflow_hidden()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_inline_input(
+                                            InlineInputTarget::DiffSearch,
+                                            ev.click_count >= 2,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(render_text_field_content(
+                                    search.query,
+                                    "在 Diff 中搜索 (Enter 下一个)…",
+                                    search.focused,
+                                    false,
+                                )),
+                        )
+                        .when(!match_label.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_color(if search.match_count == 0 {
+                                        Theme::error()
+                                    } else {
+                                        Theme::text_muted()
+                                    })
+                                    .child(SharedString::from(match_label)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("diff-search-prev")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(Theme::bg_card())
+                                .border_1()
+                                .border_color(Theme::border())
+                                .text_color(Theme::text_muted())
+                                .hover(|s| {
+                                    s.bg(Theme::bg_hover()).text_color(Theme::text_primary())
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_diff_search_match(-1, cx);
+                                }))
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .id("diff-search-next")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(Theme::bg_card())
+                                .border_1()
+                                .border_color(Theme::border())
+                                .text_color(Theme::text_muted())
+                                .hover(|s| {
+                                    s.bg(Theme::bg_hover()).text_color(Theme::text_primary())
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_diff_search_match(1, cx);
+                                }))
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .id("diff-search-close")
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_color(Theme::text_muted())
+                                .hover(|s| {
+                                    s.bg(Theme::bg_hover()).text_color(Theme::text_primary())
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_diff_search(cx);
+                                }))
+                                .child("✕"),
+                        ),
+                )
+            } else {
+                None
+            };
+
+            let search_q = if search.open {
+                search.query.as_str().trim().to_lowercase()
+            } else {
+                String::new()
+            };
+            let active_match = search.active_match;
+
+            let body = if *is_binary {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(Theme::text_muted())
+                    .child("二进制文件（不显示文本 Diff）")
+                    .into_any_element()
+            } else if hunks.is_empty() {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(Theme::text_muted())
+                    .child("无文本差异")
+                    .into_any_element()
+            } else {
+                // Continuous code viewport + visible right-edge scrollbar!
+                let scroller = div()
+                    .id("diff-scroll-area")
+                    .track_scroll(scroll_handle)
+                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .bg(Theme::bg_content())
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(Theme::mono_font())
+                            .text_xs()
+                            .flex()
+                            .flex_col()
+                            .children(hunks.iter().enumerate().map(|(h_idx, hunk)| {
+                                let mode_clone = mode.clone();
+                                div()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .when(show_hunk_headers, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(10.0))
+                                                .py(px(3.0))
+                                                .bg(Theme::bg_hunk_bar())
+                                                .border_t_1()
+                                                .border_b_1()
+                                                .border_color(Theme::border_subtle())
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_color(Theme::text_muted())
+                                                        .truncate()
+                                                        .flex_1()
+                                                        .child(SharedString::from(
+                                                            hunk.header.clone(),
+                                                        )),
+                                                )
+                                                .child(render_hunk_actions(
+                                                    &mode_clone,
+                                                    h_idx,
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .children(hunk.lines.iter().enumerate().map(
+                                                |(l_idx, line)| {
+                                                    let is_sel =
+                                                        selected_lines.contains(&(h_idx, l_idx));
+                                                    let is_active_match =
+                                                        active_match == Some((h_idx, l_idx));
+                                                    let is_search_hit = !search_q.is_empty()
+                                                        && line
+                                                            .text
+                                                            .to_lowercase()
+                                                            .contains(&search_q);
+                                                    if split_mode {
+                                                        render_split_line(
+                                                            path,
+                                                            h_idx,
+                                                            l_idx,
+                                                            line,
+                                                            is_editable,
+                                                            is_sel,
+                                                            is_search_hit,
+                                                            is_active_match,
+                                                            cx,
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        render_inline_line(
+                                                            path,
+                                                            h_idx,
+                                                            l_idx,
+                                                            line,
+                                                            is_editable,
+                                                            is_sel,
+                                                            is_search_hit,
+                                                            is_active_match,
+                                                            cx,
+                                                        )
+                                                        .into_any_element()
+                                                    }
+                                                },
+                                            )),
+                                    )
+                            })),
+                    );
+
+                let scrollbar = render_vertical_scrollbar("diff-vbar", scroll_handle, cx);
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .relative()
+                    .flex()
+                    .overflow_hidden()
+                    .child(scroller)
+                    .when_some(scrollbar, |el, bar| el.child(bar))
+                    .into_any_element()
+            };
+
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(header)
+                .when_some(search_bar, |el, bar| el.child(bar))
+                .child(body)
+                .into_any_element()
+        }
+    }
+}
+
+/// Renders a crisp vertical scrollbar supporting BOTH click-to-jump and smooth thumb dragging.
+pub fn render_vertical_scrollbar(
+    id: &'static str,
+    handle: &ScrollHandle,
+    cx: &mut Context<MyGitApp>,
+) -> Option<AnyElement> {
+    let max_y = f32::from(handle.max_offset().y);
+    let view_h = f32::from(handle.bounds().size.height);
+    if max_y <= 1.0 || view_h <= 10.0 {
+        return None;
+    }
+    let total_h = view_h + max_y;
+    let scroll_y = (-f32::from(handle.offset().y)).clamp(0.0, max_y);
+    let thumb_h = ((view_h / total_h) * view_h).clamp(28.0, view_h);
+    let travel = (view_h - thumb_h).max(1.0);
+    let thumb_top = (scroll_y / max_y) * travel;
+
+    let handle_clone = handle.clone();
+    let bounds_top = f32::from(handle.bounds().origin.y);
+
+    Some(
+        div()
+            .id(id)
+            .w(px(12.0))
+            .h_full()
+            .flex_shrink_0()
+            .relative()
+            .bg(Theme::scrollbar_track())
+            .border_l_1()
+            .border_color(Theme::border_subtle())
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let rel_y = (f32::from(ev.position.y) - bounds_top).clamp(0.0, view_h);
+                    let grab_offset = if rel_y >= thumb_top && rel_y <= thumb_top + thumb_h {
+                        rel_y - thumb_top
+                    } else {
+                        let new_top = (rel_y - thumb_h * 0.5).clamp(0.0, travel);
+                        let ratio = (new_top / travel).clamp(0.0, 1.0);
+                        handle_clone.set_offset(point(px(0.0), px(-(ratio * max_y))));
+                        thumb_h * 0.5
+                    };
+                    this.start_drag(
+                        DragTarget::DiffScrollbar {
+                            track_top: bounds_top,
+                            view_h,
+                            thumb_h,
+                            max_y,
+                            grab_offset,
+                        },
+                        ev.position,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(2.0))
+                    .right(px(2.0))
+                    .top(px(thumb_top))
+                    .h(px(thumb_h))
+                    .rounded(px(4.0))
+                    .bg(Theme::scrollbar_thumb()),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_hunk_actions(
+    mode: &DiffActionMode,
+    h_idx: usize,
+    cx: &mut Context<MyGitApp>,
+) -> impl IntoElement {
+    match mode {
+        DiffActionMode::ReadOnly => div().into_any_element(),
+        DiffActionMode::WorkingUnstaged { file_path } => {
+            let p1 = file_path.clone();
+            let p2 = file_path.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id(("stage-hunk", h_idx))
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(Theme::bg_card())
+                        .border_1()
+                        .border_color(Theme::border())
+                        .hover(|s| s.bg(Theme::bg_hover()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.action_hunk(p1.clone(), h_idx, true, false, cx);
+                        }))
+                        .child("Stage Hunk"),
+                )
+                .child(
+                    div()
+                        .id(("discard-hunk", h_idx))
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(Theme::bg_card())
+                        .border_1()
+                        .border_color(Theme::border())
+                        .text_color(Theme::error())
+                        .hover(|s| s.bg(Theme::bg_hover()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.action_hunk(p2.clone(), h_idx, false, true, cx);
+                        }))
+                        .child("Discard"),
+                )
+                .into_any_element()
+        }
+        DiffActionMode::WorkingStaged { file_path } => {
+            let p1 = file_path.clone();
+            div()
+                .id(("unstage-hunk", h_idx))
+                .px(px(7.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(Theme::bg_card())
+                .border_1()
+                .border_color(Theme::border())
+                .hover(|s| s.bg(Theme::bg_hover()))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.action_hunk(p1.clone(), h_idx, true, true, cx);
+                }))
+                .child("Unstage Hunk")
+                .into_any_element()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_line(
+    file_path: &str,
+    h_idx: usize,
+    l_idx: usize,
+    line: &crate::git::types::DiffLine,
+    is_editable: bool,
+    is_sel: bool,
+    is_search_hit: bool,
+    is_active_match: bool,
+    cx: &mut Context<MyGitApp>,
+) -> impl IntoElement {
+    let bg = if is_sel {
+        Some(Theme::diff_sel_bg())
+    } else if is_active_match || is_search_hit {
+        Some(Theme::warning_soft())
+    } else {
+        match line.kind {
+            DiffLineKind::Add => Some(Theme::diff_add_bg()),
+            DiffLineKind::Del => Some(Theme::diff_del_bg()),
+            DiffLineKind::Context => None,
+        }
+    };
+    let (prefix, prefix_color) = match line.kind {
+        DiffLineKind::Add => ("+", Theme::success()),
+        DiffLineKind::Del => ("-", Theme::error()),
+        DiffLineKind::Context => (" ", Theme::text_subtle()),
+    };
+    let old_no = line.old_line.map(|n| n.to_string()).unwrap_or_default();
+    let new_no = line.new_line.map(|n| n.to_string()).unwrap_or_default();
+
+    div()
+        .id(("diff-line", h_idx * 100_000 + l_idx))
+        .flex_shrink_0()
+        .flex()
+        .items_stretch()
+        .min_h(px(20.0))
+        .line_height(px(20.0))
+        .cursor_text()
+        .when_some(bg, |d, c| d.bg(c))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.begin_diff_line_selection(
+                    h_idx,
+                    l_idx,
+                    is_editable,
+                    ev.modifiers.shift,
+                    ev.modifiers.control || ev.modifiers.platform,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, _ev: &MouseMoveEvent, _, cx| {
+            if this.is_dragging_diff_selection() {
+                this.extend_diff_line_selection(h_idx, l_idx, is_editable, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.open_diff_context_menu(ev.position, cx);
+            }),
+        )
+        .child(
+            div()
+                .w(px(56.0))
+                .px(px(6.0))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_right()
+                .bg(Theme::bg_gutter())
+                .text_color(Theme::text_subtle())
+                .border_r_1()
+                .border_color(Theme::border_subtle())
+                .child(old_no),
+        )
+        .child(
+            div()
+                .w(px(56.0))
+                .px(px(6.0))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_right()
+                .bg(Theme::bg_gutter())
+                .text_color(Theme::text_subtle())
+                .border_r_1()
+                .border_color(Theme::border_subtle())
+                .child(new_no),
+        )
+        .child(
+            div()
+                .w(px(18.0))
+                .flex_shrink_0()
+                .text_center()
+                .text_color(prefix_color)
+                .child(prefix),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(12.0))
+                .text_color(Theme::text_primary())
+                .child(highlight_line(file_path, &line.text)),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_split_line(
+    file_path: &str,
+    h_idx: usize,
+    l_idx: usize,
+    line: &crate::git::types::DiffLine,
+    is_editable: bool,
+    is_sel: bool,
+    is_search_hit: bool,
+    is_active_match: bool,
+    cx: &mut Context<MyGitApp>,
+) -> impl IntoElement {
+    let old_no = line.old_line.map(|n| n.to_string()).unwrap_or_default();
+    let new_no = line.new_line.map(|n| n.to_string()).unwrap_or_default();
+    let left_text = if line.kind == DiffLineKind::Add {
+        ""
+    } else {
+        line.text.as_str()
+    };
+    let right_text = if line.kind == DiffLineKind::Del {
+        ""
+    } else {
+        line.text.as_str()
+    };
+    let left_bg = if is_sel && line.kind != DiffLineKind::Add {
+        Some(Theme::diff_sel_bg())
+    } else if (is_active_match || is_search_hit) && line.kind != DiffLineKind::Add {
+        Some(Theme::warning_soft())
+    } else if line.kind == DiffLineKind::Del {
+        Some(Theme::diff_del_bg())
+    } else {
+        None
+    };
+    let right_bg = if is_sel && line.kind != DiffLineKind::Del {
+        Some(Theme::diff_sel_bg())
+    } else if (is_active_match || is_search_hit) && line.kind != DiffLineKind::Del {
+        Some(Theme::warning_soft())
+    } else if line.kind == DiffLineKind::Add {
+        Some(Theme::diff_add_bg())
+    } else {
+        None
+    };
+
+    div()
+        .id(("diff-sline", h_idx * 100_000 + l_idx))
+        .flex_shrink_0()
+        .flex()
+        .items_stretch()
+        .w_full()
+        .min_h(px(20.0))
+        .line_height(px(20.0))
+        .cursor_text()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.begin_diff_line_selection(
+                    h_idx,
+                    l_idx,
+                    is_editable,
+                    ev.modifiers.shift,
+                    ev.modifiers.control || ev.modifiers.platform,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, _ev: &MouseMoveEvent, _, cx| {
+            if this.is_dragging_diff_selection() {
+                this.extend_diff_line_selection(h_idx, l_idx, is_editable, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.open_diff_context_menu(ev.position, cx);
+            }),
+        )
+        .child(
+            div()
+                .w_1_2()
+                .min_w_0()
+                .flex()
+                .items_stretch()
+                .border_r_1()
+                .border_color(Theme::border())
+                .when_some(left_bg, |d, c| d.bg(c))
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .px(px(6.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_right()
+                        .bg(Theme::bg_gutter())
+                        .text_color(Theme::text_subtle())
+                        .border_r_1()
+                        .border_color(Theme::border_subtle())
+                        .child(old_no),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .text_color(Theme::text_primary())
+                        .child(highlight_line(file_path, left_text)),
+                ),
+        )
+        .child(
+            div()
+                .w_1_2()
+                .min_w_0()
+                .flex()
+                .items_stretch()
+                .when_some(right_bg, |d, c| d.bg(c))
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .px(px(6.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_right()
+                        .bg(Theme::bg_gutter())
+                        .text_color(Theme::text_subtle())
+                        .border_r_1()
+                        .border_color(Theme::border_subtle())
+                        .child(new_no),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .text_color(Theme::text_primary())
+                        .child(highlight_line(file_path, right_text)),
+                ),
+        )
+}

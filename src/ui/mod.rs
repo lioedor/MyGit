@@ -1,0 +1,11 @@
+pub mod app_view;
+pub mod branch_diff_view;
+pub mod changes_view;
+pub mod diff_panel;
+pub mod history_view;
+pub mod overlays;
+pub mod sidebar;
+pub mod stash_view;
+pub mod syntax;
+pub mod text_input;
+pub mod theme;
