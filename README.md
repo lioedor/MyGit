@@ -75,6 +75,6 @@ chmod +x scripts/package-macos.sh
 
 ### 自动构建与发布（GitHub Actions）
 
-仓库已配置 [.github/workflows/ci-release.yml](.github/workflows/ci-release.yml)，每次推送 `main` 会自动在 **macOS Apple Silicon (`macos-14`)** 与 **Windows (`windows-latest`)** 双平台运行测试并打包产物；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会自动发布 GitHub Release 并附带 `.dmg` 与 Windows `.zip`。
+仓库已配置 [.github/workflows/ci-release.yml](.github/workflows/ci-release.yml)，每次推送 `main` 会自动在 **macOS Apple Silicon (`macos-latest`)** 与 **Windows (`windows-latest`)** 双平台运行测试并打包产物；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会自动发布 GitHub Release 并附带 `.dmg` 与 Windows `.zip`。
 
 如果不传命令行参数，启动时会自动恢复上次会话打开的 Tab（Windows 位于 `%APPDATA%\MyGit\session.json`，macOS 位于 `~/Library/Application Support/MyGit/session.json`）；首次启动若当前目录是 Git 仓库则自动打开当前目录。

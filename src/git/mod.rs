@@ -47,6 +47,9 @@ mod tests {
         runner
             .run_write_checked(&["config", "user.email", "test@example.com"])
             .unwrap();
+        runner
+            .run_write_checked(&["config", "core.autocrlf", "false"])
+            .unwrap();
         fs::write(dir.path().join("alpha.txt"), "line1\nline2\nline3\nline4\n").unwrap();
         stage_all(&runner).unwrap();
         commit_changes(&runner, "init: base file", false).unwrap();
@@ -375,7 +378,9 @@ mod tests {
         // Reset --hard back to dev
         reset_to_commit(&runner, "dev", ResetMode::Hard).unwrap();
         assert_eq!(
-            fs::read_to_string(dir.path().join("alpha.txt")).unwrap(),
+            fs::read_to_string(dir.path().join("alpha.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "line1\nline2\nline3\nline4\n"
         );
 

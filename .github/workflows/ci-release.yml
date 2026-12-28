@@ -14,9 +14,12 @@ env:
 jobs:
   build-macos:
     name: macOS (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup MSVC / Windows SDK (for rc.exe icon embedding)
+        uses: ilammy/msvc-dev-cmd@v1
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -46,6 +49,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup MSVC / Windows SDK (for rc.exe icon embedding)
+        uses: ilammy/msvc-dev-cmd@v1
 
       - uses: dtolnay/rust-toolchain@stable
 
