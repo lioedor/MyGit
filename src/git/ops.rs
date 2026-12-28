@@ -324,6 +324,8 @@ pub fn open_external_merge_tool(runner: &GitRunner, file_path: &str) -> Result<(
     cmd.arg("--merge").arg(&full);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_os = "macos")]
+    cmd.env("PATH", crate::git::runner::macos_augmented_path());
     if cmd.spawn().is_ok() {
         return Ok(());
     }
@@ -333,6 +335,8 @@ pub fn open_external_merge_tool(runner: &GitRunner, file_path: &str) -> Result<(
         .args(["mergetool", "--no-prompt", file_path]);
     #[cfg(windows)]
     fallback.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_os = "macos")]
+    fallback.env("PATH", crate::git::runner::macos_augmented_path());
     fallback
         .spawn()
         .context("failed to launch VS Code or git mergetool")?;
@@ -432,7 +436,7 @@ pub(crate) fn normalize_windows_path(path: &Path) -> String {
     stripped.replace('/', r"\")
 }
 
-/// Reveals a file or directory in Windows Explorer (or system file manager).
+/// Reveals a file or directory in Windows Explorer, macOS Finder, or Linux file manager.
 pub fn reveal_in_explorer(abs_path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -459,9 +463,42 @@ pub fn reveal_in_explorer(abs_path: &Path) -> Result<()> {
         cmd.spawn().context("failed to launch explorer.exe")?;
         return Ok(());
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = abs_path;
+        let mut cmd = Command::new("open");
+        if abs_path.is_file() {
+            cmd.arg("-R").arg(abs_path);
+        } else if abs_path.is_dir() {
+            cmd.arg(abs_path);
+        } else {
+            let mut cur = abs_path.parent();
+            while let Some(p) = cur {
+                if p.exists() {
+                    cmd.arg(p);
+                    cmd.spawn().context("failed to launch Finder")?;
+                    return Ok(());
+                }
+                cur = p.parent();
+            }
+            bail!("目标路径不存在: {}", abs_path.display());
+        }
+        cmd.spawn().context("failed to launch Finder")?;
+        return Ok(());
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let target = if abs_path.is_dir() {
+            abs_path.to_path_buf()
+        } else {
+            abs_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| abs_path.to_path_buf())
+        };
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .context("failed to launch xdg-open")?;
         Ok(())
     }
 }
@@ -477,6 +514,8 @@ pub fn open_in_external_editor(abs_path: &Path) -> Result<()> {
     vscode.arg(&target);
     #[cfg(windows)]
     vscode.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_os = "macos")]
+    vscode.env("PATH", crate::git::runner::macos_augmented_path());
     if vscode.spawn().is_ok() {
         return Ok(());
     }
@@ -489,14 +528,25 @@ pub fn open_in_external_editor(abs_path: &Path) -> Result<()> {
         cmd.spawn().context("failed to open file in default app")?;
         return Ok(());
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = target;
+        Command::new("open")
+            .arg(&target)
+            .spawn()
+            .context("failed to open file in default app")?;
+        return Ok(());
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .context("failed to open file in default app")?;
         Ok(())
     }
 }
 
-/// Opens a terminal window rooted at `repo_dir` (Windows Terminal `wt.exe` or PowerShell).
+/// Opens a terminal window rooted at `repo_dir` (Windows Terminal/PowerShell, macOS iTerm/Terminal).
 pub fn open_in_terminal(repo_dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -519,7 +569,27 @@ pub fn open_in_terminal(repo_dir: &Path) -> Result<()> {
         ps.spawn().context("failed to launch terminal")?;
         return Ok(());
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        for app in ["Ghostty", "iTerm", "Warp"] {
+            if Path::new(&format!("/Applications/{app}.app")).exists()
+                && Command::new("open")
+                    .args(["-a", app])
+                    .arg(repo_dir)
+                    .spawn()
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(repo_dir)
+            .spawn()
+            .context("failed to launch Terminal.app")?;
+        return Ok(());
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = repo_dir;
         Ok(())

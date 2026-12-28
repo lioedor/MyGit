@@ -97,6 +97,15 @@ impl Default for SessionConfig {
 
 impl SessionConfig {
     pub fn config_path() -> PathBuf {
+        #[cfg(target_os = "macos")]
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("MyGit")
+                .join("session.json");
+        }
+
         if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("MyGit").join("session.json")
         } else if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {

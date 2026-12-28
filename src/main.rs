@@ -6,11 +6,14 @@ mod ui;
 use std::path::PathBuf;
 
 use gpui::{
-    App, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, Focusable, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions,
+    WindowBounds, WindowOptions, point, prelude::*, px, size,
 };
 
 use crate::git::rebase_seq::handle_internal_editor_if_requested;
 use crate::ui::app_view::MyGitApp;
+
+gpui::actions!(mygit, [Quit]);
 
 fn main() {
     handle_internal_editor_if_requested();
@@ -25,6 +28,16 @@ fn main() {
     let ipc_rx = ipc::start_ipc_server();
 
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.on_action(|_: &Quit, cx: &mut App| {
+            cx.quit();
+        });
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus(vec![Menu::new("MyGit").items(vec![
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit MyGit", Quit),
+        ])]);
+
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let open_task = cx.open_window(
             WindowOptions {
@@ -33,7 +46,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("MyGit".into()),
                     appears_transparent: true,
-                    ..Default::default()
+                    traffic_light_position: Some(point(px(12.0), px(12.0))),
                 }),
                 ..Default::default()
             },

@@ -1010,7 +1010,10 @@ pub fn render_history_view(
             .justify_center()
             .text_xs()
             .text_color(Theme::text_muted())
-            .child("右键提交可 Interactive Rebase / Squash / Drop / Reword / Reset / Tag；↑/↓ 切换提交，Ctrl+Click 选 2 条自动对比")
+            .child(format!(
+                "右键提交可 Interactive Rebase / Squash / Drop / Reword / Reset / Tag；↑/↓ 切换提交，{} 选 2 条自动对比",
+                Theme::shortcut("Click")
+            ))
             .into_any_element()
     };
 

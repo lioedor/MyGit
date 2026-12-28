@@ -268,13 +268,37 @@ impl TextField {
                     return TextFieldKeyOutcome::CursorMoved;
                 }
                 "left" => {
-                    let target = self.prev_word_boundary(self.cursor);
+                    let target = if cfg!(target_os = "macos") && ks.modifiers.platform {
+                        if multiline {
+                            self.line_start(self.cursor)
+                        } else {
+                            0
+                        }
+                    } else {
+                        self.prev_word_boundary(self.cursor)
+                    };
                     self.move_cursor(target, shift);
                     return TextFieldKeyOutcome::CursorMoved;
                 }
                 "right" => {
-                    let target = self.next_word_boundary(self.cursor);
+                    let target = if cfg!(target_os = "macos") && ks.modifiers.platform {
+                        if multiline {
+                            self.line_end(self.cursor)
+                        } else {
+                            self.text.len()
+                        }
+                    } else {
+                        self.next_word_boundary(self.cursor)
+                    };
                     self.move_cursor(target, shift);
+                    return TextFieldKeyOutcome::CursorMoved;
+                }
+                "up" if cfg!(target_os = "macos") && ks.modifiers.platform => {
+                    self.move_cursor(0, shift);
+                    return TextFieldKeyOutcome::CursorMoved;
+                }
+                "down" if cfg!(target_os = "macos") && ks.modifiers.platform => {
+                    self.move_cursor(self.text.len(), shift);
                     return TextFieldKeyOutcome::CursorMoved;
                 }
                 "home" => {
@@ -290,10 +314,56 @@ impl TextField {
                         return TextFieldKeyOutcome::TextChanged;
                     }
                     let cur = self.clamp_boundary(self.cursor);
+                    let prev = if cfg!(target_os = "macos") && ks.modifiers.platform {
+                        if multiline { self.line_start(cur) } else { 0 }
+                    } else {
+                        self.prev_word_boundary(cur)
+                    };
+                    if prev < cur {
+                        self.text.replace_range(prev..cur, "");
+                        self.cursor = prev;
+                        return TextFieldKeyOutcome::TextChanged;
+                    }
+                    return TextFieldKeyOutcome::CursorMoved;
+                }
+                _ => return TextFieldKeyOutcome::Ignored,
+            }
+        }
+
+        // macOS Option+Arrow / Option+Backspace word navigation & deletion
+        if alt && !ctrl {
+            match ks.key.as_str() {
+                "left" => {
+                    let target = self.prev_word_boundary(self.cursor);
+                    self.move_cursor(target, shift);
+                    return TextFieldKeyOutcome::CursorMoved;
+                }
+                "right" => {
+                    let target = self.next_word_boundary(self.cursor);
+                    self.move_cursor(target, shift);
+                    return TextFieldKeyOutcome::CursorMoved;
+                }
+                "backspace" => {
+                    if self.delete_selection() {
+                        return TextFieldKeyOutcome::TextChanged;
+                    }
+                    let cur = self.clamp_boundary(self.cursor);
                     let prev = self.prev_word_boundary(cur);
                     if prev < cur {
                         self.text.replace_range(prev..cur, "");
                         self.cursor = prev;
+                        return TextFieldKeyOutcome::TextChanged;
+                    }
+                    return TextFieldKeyOutcome::CursorMoved;
+                }
+                "delete" => {
+                    if self.delete_selection() {
+                        return TextFieldKeyOutcome::TextChanged;
+                    }
+                    let cur = self.clamp_boundary(self.cursor);
+                    let next = self.next_word_boundary(cur);
+                    if next > cur {
+                        self.text.replace_range(cur..next, "");
                         return TextFieldKeyOutcome::TextChanged;
                     }
                     return TextFieldKeyOutcome::CursorMoved;

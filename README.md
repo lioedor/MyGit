@@ -22,17 +22,19 @@
 
 ## 常用快捷键
 
-| 快捷键 | 功能 |
+| 快捷键（Windows / macOS） | 功能 |
 | :--- | :--- |
-| `Ctrl+K` | 打开命令面板 |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | 切换 Local Changes / Branch Diff / Commits |
-| `Alt+1..9` | 切换顶部仓库 Tab |
+| `Ctrl+K` / `⌘K` | 打开命令面板 |
+| `Ctrl+1..3` / `⌘1..3` | 切换 Local Changes / Branch Diff / Commits |
+| `Ctrl+T` / `⌘T` | 打开仓库 / 最近工作区弹窗 |
+| `Ctrl+W` / `⌘W` | 关闭当前仓库 Tab（也支持鼠标中键关闭） |
+| `Ctrl+Tab` / `Alt+1..9` | 循环切换或按序号直达顶部仓库 Tab |
 | `↑` / `↓` | 遍历提交列表或文件列表 |
 | `Space` | Local Changes 快捷 Stage / Unstage 当前选中文件 |
-| `Ctrl+F` | Diff 内搜索（`Enter` / `Shift+Enter` 上下定位） |
+| `Ctrl+F` / `⌘F` | Diff 内搜索（`Enter` / `Shift+Enter` 上下定位） |
 | `F7` / `Shift+F7` | 跳转到下一处 / 上一处 Diff Hunk |
-| `Ctrl+C` | 复制 Diff 选中代码行 |
-| `Ctrl+Enter` | 在 Commit 编辑框提交 / Amend |
+| `Ctrl+C` / `⌘C` | 复制 Diff 选中代码行 |
+| `Ctrl+Enter` / `⌘Enter` | 在 Commit 编辑框提交 / Amend |
 | `F5` | 手动刷新当前 Tab |
 
 ## 文档索引
@@ -44,7 +46,9 @@
 
 ## 构建与运行
 
-需要 Rust 工具链（MSVC / Windows 原生支持 DirectX 11 + DirectWrite）与系统 `git`（建议 2.40+）。
+支持 **Windows（DirectX 11 + DirectWrite）** 与 **macOS（Metal + AppKit + CoreText）**，需要 Rust 工具链（1.85+，Edition 2024）与系统 `git`（建议 2.40+）。
+
+### Windows
 
 ```powershell
 # 运行 Git 引擎单元与集成测试（基于真实临时 Git 仓库）
@@ -57,4 +61,20 @@ cargo build --release
 .\target\release\mygit.exe F:\path\to\repo1 F:\path\to\repo2
 ```
 
-如果不传命令行参数，启动时会自动恢复上次会话打开的 Tab（配置文件位于 `%APPDATA%\MyGit\session.json`）；首次启动若当前目录是 Git 仓库则自动打开当前目录。
+### macOS
+
+```bash
+# 运行测试并构建 Release
+cargo test
+cargo build --release
+
+# 打包为原生 MyGit.app（含 .icns 图标）和 MyGit-macos-<arch>.dmg
+chmod +x scripts/package-macos.sh
+./scripts/package-macos.sh
+```
+
+### 自动构建与发布（GitHub Actions）
+
+仓库已配置 [.github/workflows/ci-release.yml](.github/workflows/ci-release.yml)，每次推送 `main` 会自动在 **macOS Apple Silicon (`macos-14`)** 与 **Windows (`windows-latest`)** 双平台运行测试并打包产物；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会自动发布 GitHub Release 并附带 `.dmg` 与 Windows `.zip`。
+
+如果不传命令行参数，启动时会自动恢复上次会话打开的 Tab（Windows 位于 `%APPDATA%\MyGit\session.json`，macOS 位于 `~/Library/Application Support/MyGit/session.json`）；首次启动若当前目录是 Git 仓库则自动打开当前目录。

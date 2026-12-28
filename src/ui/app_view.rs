@@ -1550,7 +1550,11 @@ impl MyGitApp {
         if sel_count > 0 {
             items.push(ContextMenuItem::Item {
                 label: format!("复制选中的 {sel_count} 行"),
-                shortcut: Some("Ctrl+C"),
+                shortcut: Some(if cfg!(target_os = "macos") {
+                    "⌘C"
+                } else {
+                    "Ctrl+C"
+                }),
                 danger: false,
                 disabled: false,
                 action: MenuAction::CopyDiffSelection,
@@ -3098,17 +3102,20 @@ impl MyGitApp {
             ),
             (
                 "View",
-                "Switch to Local Changes (Ctrl+1)".to_string(),
+                format!("Switch to Local Changes ({})", Theme::shortcut("1")),
                 MenuAction::SwitchView(ActiveView::LocalChanges),
             ),
             (
                 "View",
-                format!("Switch to Branch Diff vs {base} (Ctrl+2)"),
+                format!(
+                    "Switch to Branch Diff vs {base} ({})",
+                    Theme::shortcut("2")
+                ),
                 MenuAction::SwitchView(ActiveView::BranchDiff),
             ),
             (
                 "View",
-                "Switch to Commits History (Ctrl+3)".to_string(),
+                format!("Switch to Commits History ({})", Theme::shortcut("3")),
                 MenuAction::SwitchView(ActiveView::Commits),
             ),
             (
@@ -4029,10 +4036,18 @@ impl MyGitApp {
         }
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let alt = ks.modifiers.alt;
+
+        #[cfg(target_os = "macos")]
+        if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("m") {
+            window.minimize_window();
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
 
         if ks.key == "escape" {
             self.context_menu = None;
@@ -4452,13 +4467,19 @@ impl Render for MyGitApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab();
         let is_max = window.is_maximized();
+        let is_macos = cfg!(target_os = "macos");
+        let macos_left_pad = if is_macos && !window.is_fullscreen() {
+            px(74.0)
+        } else {
+            px(8.0)
+        };
         let light = is_light_mode();
 
-        // 1. Custom Self-Drawn Titlebar + Multi-Tab Bar (draggable empty area + window controls!)
+        // 1. Custom Self-Drawn Titlebar + Multi-Tab Bar (macOS traffic-light safe + Windows controls)
         let tab_bar = div()
             .h(px(38.0))
             .flex_shrink_0()
-            .pl(px(8.0))
+            .pl(macos_left_pad)
             .bg(Theme::bg_sidebar())
             .border_b_1()
             .border_color(Theme::border())
@@ -4685,56 +4706,62 @@ impl Render for MyGitApp {
                                             .bg(Theme::bg_sidebar())
                                             .border_1()
                                             .border_color(Theme::border())
-                                            .child("Ctrl+K"),
+                                            .child(Theme::shortcut("K")),
                                     ),
                             ),
                     )
-                    // Self-drawn Windows titlebar controls
-                    .child(
-                        div()
-                            .id("win-min-btn")
-                            .w(px(42.0))
-                            .h_full()
-                            .window_control_area(WindowControlArea::Min)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(Theme::text_muted())
-                            .hover(|s| s.bg(Theme::bg_hover()).text_color(Theme::text_primary()))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.minimize_window())
-                            .child("─"),
-                    )
-                    .child(
-                        div()
-                            .id("win-max-btn")
-                            .w(px(42.0))
-                            .h_full()
-                            .window_control_area(WindowControlArea::Max)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(Theme::text_muted())
-                            .hover(|s| s.bg(Theme::bg_hover()).text_color(Theme::text_primary()))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.zoom_window())
-                            .child(if is_max { "❐" } else { "□" }),
-                    )
-                    .child(
-                        div()
-                            .id("win-close-btn")
-                            .w(px(44.0))
-                            .h_full()
-                            .window_control_area(WindowControlArea::Close)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(Theme::text_muted())
-                            .hover(|s| s.bg(Theme::error()).text_color(Theme::accent_fg()))
-                            .cursor_pointer()
-                            .on_click(|_, window, _| window.remove_window())
-                            .child("✕"),
-                    ),
+                    // Self-drawn Windows/Linux titlebar controls (macOS uses native traffic lights)
+                    .when(!is_macos, |el| {
+                        el.child(
+                            div()
+                                .id("win-min-btn")
+                                .w(px(42.0))
+                                .h_full()
+                                .window_control_area(WindowControlArea::Min)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(Theme::text_muted())
+                                .hover(|s| {
+                                    s.bg(Theme::bg_hover()).text_color(Theme::text_primary())
+                                })
+                                .cursor_pointer()
+                                .on_click(|_, window, _| window.minimize_window())
+                                .child("─"),
+                        )
+                        .child(
+                            div()
+                                .id("win-max-btn")
+                                .w(px(42.0))
+                                .h_full()
+                                .window_control_area(WindowControlArea::Max)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(Theme::text_muted())
+                                .hover(|s| {
+                                    s.bg(Theme::bg_hover()).text_color(Theme::text_primary())
+                                })
+                                .cursor_pointer()
+                                .on_click(|_, window, _| window.zoom_window())
+                                .child(if is_max { "❐" } else { "□" }),
+                        )
+                        .child(
+                            div()
+                                .id("win-close-btn")
+                                .w(px(44.0))
+                                .h_full()
+                                .window_control_area(WindowControlArea::Close)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(Theme::text_muted())
+                                .hover(|s| s.bg(Theme::error()).text_color(Theme::accent_fg()))
+                                .cursor_pointer()
+                                .on_click(|_, window, _| window.remove_window())
+                                .child("✕"),
+                        )
+                    }),
             );
 
         // 2. Main Body (Resizable Sidebar + Active Workspace View)

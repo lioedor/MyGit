@@ -21,6 +21,22 @@ const MAX_LOG_ENTRIES: usize = 120;
 pub type CommandLogSink = Arc<Mutex<VecDeque<CommandLogEntry>>>;
 pub type ActivePidSlot = Arc<Mutex<Option<u32>>>;
 
+#[cfg(target_os = "macos")]
+/// Augments `PATH` when launched from macOS Finder/Dock so Homebrew git/ssh/code are always found.
+pub(crate) fn macos_augmented_path() -> String {
+    let cur = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<&str> = Vec::new();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        if !cur.split(':').any(|p| p == extra) {
+            parts.push(extra);
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(&cur);
+    }
+    parts.join(":")
+}
+
 /// Kills an active git subprocess tree cleanly (used by Status Bar Cancel button).
 pub fn kill_active_pid(slot: &ActivePidSlot) -> bool {
     let pid = slot.lock().ok().and_then(|mut g| g.take());
@@ -174,6 +190,9 @@ impl GitRunner {
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+
+        #[cfg(target_os = "macos")]
+        cmd.env("PATH", macos_augmented_path());
 
         let mut child = cmd
             .spawn()

@@ -384,9 +384,9 @@ pub fn render_changes_view(
         .when(tab.status.operation.is_none(), |el| {
             let is_focused = focused_input == Some(InlineInputTarget::CommitMessage);
             let placeholder = if tab.amend_mode {
-                "Amend commit message… (Ctrl+Enter)"
+                format!("Amend commit message… ({})", Theme::shortcut("Enter"))
             } else {
-                "Commit summary… (Ctrl+Enter)"
+                format!("Commit summary… ({})", Theme::shortcut("Enter"))
             };
             el.child(
                 div()
@@ -427,7 +427,7 @@ pub fn render_changes_view(
                             )
                             .child(render_text_field_content(
                                 &tab.commit_message,
-                                placeholder,
+                                &placeholder,
                                 is_focused,
                                 true,
                             )),

@@ -35,6 +35,19 @@ impl Theme {
         }
     }
 
+    /// Primary platform modifier key prefix for UI shortcut labels (`⌘` on macOS, `Ctrl+` elsewhere).
+    pub fn mod_key() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        }
+    }
+
+    pub fn shortcut(key: &str) -> String {
+        format!("{}{key}", Self::mod_key())
+    }
+
     // Surfaces
     pub fn bg_base() -> Rgba {
         Self::pick(rgb(0x16181d), rgb(0xffffff))
