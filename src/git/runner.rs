@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -35,6 +35,154 @@ pub(crate) fn macos_augmented_path() -> String {
         parts.push(&cur);
     }
     parts.join(":")
+}
+
+/// Checks whether a git invocation performs remote network I/O and should inherit system proxy env.
+fn is_network_git_command(args: &[&str]) -> bool {
+    let mut skip_next = false;
+    for &arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return matches!(
+            arg,
+            "fetch" | "pull" | "push" | "clone" | "ls-remote" | "submodule" | "remote"
+        );
+    }
+    false
+}
+
+/// Parses `scutil --proxy` output into standard proxy environment variables (`http_proxy`,
+/// `https_proxy`, `all_proxy`, `no_proxy` and uppercase equivalents).
+#[cfg(any(target_os = "macos", test))]
+fn parse_scutil_proxy(raw: &str) -> Vec<(String, String)> {
+    let mut http_enable = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    let mut https_enable = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut socks_enable = false;
+    let mut socks_host = String::new();
+    let mut socks_port = String::new();
+    let mut exceptions: Vec<String> = Vec::new();
+    let mut in_exceptions = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if in_exceptions {
+            if trimmed == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let v = val.trim();
+                if !v.is_empty() && v != "<local>" {
+                    exceptions.push(v.to_string());
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("ExceptionsList") && trimmed.contains('{') {
+            in_exceptions = true;
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "HTTPEnable" => http_enable = val == "1",
+            "HTTPProxy" => http_host = val.to_string(),
+            "HTTPPort" => http_port = val.to_string(),
+            "HTTPSEnable" => https_enable = val == "1",
+            "HTTPSProxy" => https_host = val.to_string(),
+            "HTTPSPort" => https_port = val.to_string(),
+            "SOCKSEnable" => socks_enable = val == "1",
+            "SOCKSProxy" => socks_host = val.to_string(),
+            "SOCKSPort" => socks_port = val.to_string(),
+            _ => {}
+        }
+    }
+
+    let mut envs = Vec::new();
+    let has_http = http_enable && !http_host.is_empty() && !http_port.is_empty();
+    let has_https = https_enable && !https_host.is_empty() && !https_port.is_empty();
+    let has_socks = socks_enable && !socks_host.is_empty() && !socks_port.is_empty();
+
+    if has_http {
+        let url = format!("http://{http_host}:{http_port}");
+        envs.push(("http_proxy".to_string(), url.clone()));
+        envs.push(("HTTP_PROXY".to_string(), url));
+    }
+    if has_https {
+        let url = format!("http://{https_host}:{https_port}");
+        envs.push(("https_proxy".to_string(), url.clone()));
+        envs.push(("HTTPS_PROXY".to_string(), url));
+    }
+    if has_socks && !has_http && !has_https {
+        let url = format!("socks5h://{socks_host}:{socks_port}");
+        envs.push(("all_proxy".to_string(), url.clone()));
+        envs.push(("ALL_PROXY".to_string(), url));
+    }
+    if !envs.is_empty() && !exceptions.is_empty() {
+        let no_proxy = exceptions.join(",");
+        envs.push(("no_proxy".to_string(), no_proxy.clone()));
+        envs.push(("NO_PROXY".to_string(), no_proxy));
+    }
+    envs
+}
+
+#[cfg(target_os = "macos")]
+/// Reads macOS System Proxy (`scutil --proxy`) with a 5-second cache so GUI launches from
+/// Finder/Dock automatically respect Clash/Surge/VPN system proxies without overriding shell env.
+fn macos_system_proxy_envs() -> Vec<(String, String)> {
+    // Respect explicit proxy env vars if already inherited from terminal / launchctl
+    for key in [
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ] {
+        if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
+            return Vec::new();
+        }
+    }
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(String, String)>)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_secs(5) {
+                return cached.clone();
+            }
+        }
+    }
+
+    let parsed = Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_scutil_proxy(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), parsed.clone()));
+    }
+    parsed
 }
 
 /// Kills an active git subprocess tree cleanly (used by Status Bar Cancel button).
@@ -192,7 +340,14 @@ impl GitRunner {
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         #[cfg(target_os = "macos")]
-        cmd.env("PATH", macos_augmented_path());
+        {
+            cmd.env("PATH", macos_augmented_path());
+            if is_network_git_command(args) {
+                for (k, v) in macos_system_proxy_envs() {
+                    cmd.env(k, v);
+                }
+            }
+        }
 
         let mut child = cmd
             .spawn()
@@ -301,5 +456,63 @@ fn summarize_output(primary: &str, fallback: &str) -> String {
         out
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scutil_proxy_parser_extracts_http_https_and_exceptions() {
+        let sample = r#"
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : localhost
+    2 : *.local
+    3 : <local>
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7897
+  SOCKSProxy : 127.0.0.1
+}
+"#;
+        let envs = parse_scutil_proxy(sample);
+        assert!(envs.contains(&("http_proxy".into(), "http://127.0.0.1:7897".into())));
+        assert!(envs.contains(&("https_proxy".into(), "http://127.0.0.1:7897".into())));
+        assert!(envs.contains(&("no_proxy".into(), "127.0.0.1,localhost,*.local".into())));
+        assert!(!envs.iter().any(|(k, _)| k.eq_ignore_ascii_case("all_proxy")));
+    }
+
+    #[test]
+    fn scutil_proxy_parser_falls_back_to_socks5h_when_only_socks_enabled() {
+        let sample = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}
+"#;
+        let envs = parse_scutil_proxy(sample);
+        assert!(envs.contains(&("all_proxy".into(), "socks5h://127.0.0.1:1080".into())));
+        assert!(envs.contains(&("ALL_PROXY".into(), "socks5h://127.0.0.1:1080".into())));
+    }
+
+    #[test]
+    fn detects_network_git_commands() {
+        assert!(is_network_git_command(&["-c", "core.quotepath=false", "fetch", "origin"]));
+        assert!(is_network_git_command(&["--no-optional-locks", "pull", "--rebase"]));
+        assert!(is_network_git_command(&["-c", "core.quotepath=false", "push", "origin", "main"]));
+        assert!(!is_network_git_command(&["--no-optional-locks", "status", "--porcelain=v2"]));
+        assert!(!is_network_git_command(&["-c", "core.quotepath=false", "diff", "--", "a.rs"]));
     }
 }

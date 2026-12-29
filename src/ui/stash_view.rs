@@ -1,11 +1,11 @@
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, div, prelude::*, px,
 };
 
 use crate::git::types::{DiffOptions, FileChangeKind};
 use crate::state::workspace::RepoTabState;
-use crate::ui::app_view::{DragTarget, MyGitApp};
+use crate::ui::app_view::{DragTarget, MenuAction, MyGitApp};
 use crate::ui::changes_view::split_dir_name;
 use crate::ui::diff_panel::{DiffActionMode, DiffSearchView, render_diff_panel};
 use crate::ui::theme::Theme;
@@ -19,7 +19,7 @@ pub fn render_stash_view(
     split_mode: bool,
     diff_opts: DiffOptions,
     diff_search: DiffSearchView<'_>,
-    diff_scroll: &ScrollHandle,
+    diff_scroll: &UniformListScrollHandle,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let entry = tab.stashes.iter().find(|s| s.reference == stash_ref);
@@ -130,7 +130,10 @@ pub fn render_stash_view(
                                 .hover(|s| s.bg(Theme::bg_hover()))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.action_stash_drop(ref_drop.clone(), cx);
+                                    this.dispatch_menu_action(
+                                        MenuAction::StashDrop(ref_drop.clone()),
+                                        cx,
+                                    );
                                 }))
                                 .child("Drop"),
                         ),

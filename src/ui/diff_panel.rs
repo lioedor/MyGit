@@ -2,12 +2,12 @@ use std::collections::HashSet;
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    div, point, prelude::*, px,
+    MouseMoveEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, div, point, prelude::*, px, uniform_list,
 };
 
 use crate::git::types::{DiffLineKind, DiffOptions, DiffResult};
-use crate::ui::app_view::{DragTarget, InlineInputTarget, MyGitApp};
+use crate::ui::app_view::{DragTarget, InlineInputTarget, MenuAction, MyGitApp};
 use crate::ui::syntax::highlight_line;
 use crate::ui::text_input::{TextField, render_search_icon, render_text_field_content};
 use crate::ui::theme::Theme;
@@ -44,7 +44,7 @@ pub fn render_diff_panel(
     search: DiffSearchView<'_>,
     mode: DiffActionMode,
     selected_lines: &HashSet<(usize, usize)>,
-    scroll_handle: &ScrollHandle,
+    scroll_handle: &UniformListScrollHandle,
     header_extra: Option<String>,
     empty_label: &str,
     cx: &mut Context<MyGitApp>,
@@ -700,109 +700,139 @@ pub fn render_diff_panel(
                     .child("无文本差异")
                     .into_any_element()
             } else {
-                // Continuous code viewport + visible right-edge scrollbar!
-                let scroller = div()
-                    .id("diff-scroll-area")
-                    .track_scroll(scroll_handle)
-                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .bg(Theme::bg_content())
-                    .child(
-                        div()
-                            .w_full()
-                            .font_family(Theme::mono_font())
-                            .text_xs()
-                            .flex()
-                            .flex_col()
-                            .children(hunks.iter().enumerate().map(|(h_idx, hunk)| {
-                                let mode_clone = mode.clone();
-                                div()
-                                    .flex_shrink_0()
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .when(show_hunk_headers, |el| {
-                                        el.child(
+                // Virtualized uniform_list viewport: ONLY renders & syntax-highlights visible rows (~35)
+                // instead of thousands of DOM nodes, eliminating CPU spikes on load & 120Hz trackpad scroll!
+                #[derive(Clone, Copy)]
+                enum DiffRowRef {
+                    HunkHeader(usize),
+                    CodeLine(usize, usize),
+                }
+
+                let mut row_map: Vec<DiffRowRef> = Vec::new();
+                for (h_idx, hunk) in hunks.iter().enumerate() {
+                    if show_hunk_headers {
+                        row_map.push(DiffRowRef::HunkHeader(h_idx));
+                    }
+                    for l_idx in 0..hunk.lines.len() {
+                        row_map.push(DiffRowRef::CodeLine(h_idx, l_idx));
+                    }
+                }
+                let total_rows = row_map.len();
+                let mode_for_list = mode.clone();
+                let search_q_list = search_q;
+
+                let vlist = uniform_list(
+                    "diff-vlist",
+                    total_rows,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let mut out = Vec::with_capacity(range.len());
+                        let Some(DiffResult::Ready {
+                            path: cur_path,
+                            hunks: cur_hunks,
+                            ..
+                        }) = this.active_diff_result()
+                        else {
+                            return out;
+                        };
+                        let cur_path = cur_path.clone();
+                        let cur_selected: HashSet<(usize, usize)> = this
+                            .active_diff_selected_lines()
+                            .cloned()
+                            .unwrap_or_default();
+
+                        // Snapshot only the visible slice references (at most ~50 rows)
+                        let visible_entries: Vec<_> = range
+                            .filter_map(|row_idx| {
+                                let entry = *row_map.get(row_idx)?;
+                                match entry {
+                                    DiffRowRef::HunkHeader(h_idx) => cur_hunks
+                                        .get(h_idx)
+                                        .map(|h| (row_idx, Some((h_idx, h.header.clone())), None)),
+                                    DiffRowRef::CodeLine(h_idx, l_idx) => cur_hunks
+                                        .get(h_idx)
+                                        .and_then(|h| h.lines.get(l_idx))
+                                        .map(|l| (row_idx, None, Some((h_idx, l_idx, l.clone())))),
+                                }
+                            })
+                            .collect();
+
+                        for (_row_idx, hdr, line_opt) in visible_entries {
+                            if let Some((h_idx, hunk_header)) = hdr {
+                                out.push(
+                                    div()
+                                        .id(("diff-hunk-hdr", h_idx))
+                                        .w_full()
+                                        .h(px(22.0))
+                                        .line_height(px(22.0))
+                                        .px(px(10.0))
+                                        .bg(Theme::bg_hunk_bar())
+                                        .border_t_1()
+                                        .border_b_1()
+                                        .border_color(Theme::border_subtle())
+                                        .font_family(Theme::mono_font())
+                                        .text_xs()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .overflow_hidden()
+                                        .child(
                                             div()
-                                                .flex_shrink_0()
-                                                .px(px(10.0))
-                                                .py(px(3.0))
-                                                .bg(Theme::bg_hunk_bar())
-                                                .border_t_1()
-                                                .border_b_1()
-                                                .border_color(Theme::border_subtle())
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .text_color(Theme::text_muted())
-                                                        .truncate()
-                                                        .flex_1()
-                                                        .child(SharedString::from(
-                                                            hunk.header.clone(),
-                                                        )),
-                                                )
-                                                .child(render_hunk_actions(
-                                                    &mode_clone,
-                                                    h_idx,
-                                                    cx,
-                                                )),
+                                                .text_color(Theme::text_muted())
+                                                .truncate()
+                                                .flex_1()
+                                                .child(SharedString::from(hunk_header)),
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .children(hunk.lines.iter().enumerate().map(
-                                                |(l_idx, line)| {
-                                                    let is_sel =
-                                                        selected_lines.contains(&(h_idx, l_idx));
-                                                    let is_active_match =
-                                                        active_match == Some((h_idx, l_idx));
-                                                    let is_search_hit = !search_q.is_empty()
-                                                        && line
-                                                            .text
-                                                            .to_lowercase()
-                                                            .contains(&search_q);
-                                                    if split_mode {
-                                                        render_split_line(
-                                                            path,
-                                                            h_idx,
-                                                            l_idx,
-                                                            line,
-                                                            is_editable,
-                                                            is_sel,
-                                                            is_search_hit,
-                                                            is_active_match,
-                                                            cx,
-                                                        )
-                                                        .into_any_element()
-                                                    } else {
-                                                        render_inline_line(
-                                                            path,
-                                                            h_idx,
-                                                            l_idx,
-                                                            line,
-                                                            is_editable,
-                                                            is_sel,
-                                                            is_search_hit,
-                                                            is_active_match,
-                                                            cx,
-                                                        )
-                                                        .into_any_element()
-                                                    }
-                                                },
-                                            )),
-                                    )
-                            })),
-                    );
+                                        .child(render_hunk_actions(&mode_for_list, h_idx, cx))
+                                        .into_any_element(),
+                                );
+                            } else if let Some((h_idx, l_idx, line)) = line_opt {
+                                let is_sel = cur_selected.contains(&(h_idx, l_idx));
+                                let is_active_match = active_match == Some((h_idx, l_idx));
+                                let is_search_hit = !search_q_list.is_empty()
+                                    && line.text.to_lowercase().contains(&search_q_list);
+                                if split_mode {
+                                    out.push(
+                                        render_split_line(
+                                            &cur_path,
+                                            h_idx,
+                                            l_idx,
+                                            &line,
+                                            is_editable,
+                                            is_sel,
+                                            is_search_hit,
+                                            is_active_match,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    );
+                                } else {
+                                    out.push(
+                                        render_inline_line(
+                                            &cur_path,
+                                            h_idx,
+                                            l_idx,
+                                            &line,
+                                            is_editable,
+                                            is_sel,
+                                            is_search_hit,
+                                            is_active_match,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    );
+                                }
+                            }
+                        }
+                        out
+                    }),
+                )
+                .track_scroll(scroll_handle)
+                .flex_1()
+                .h_full()
+                .min_h_0()
+                .min_w_0()
+                .bg(Theme::bg_content());
 
                 let scrollbar = render_vertical_scrollbar("diff-vbar", scroll_handle, cx);
 
@@ -813,7 +843,7 @@ pub fn render_diff_panel(
                     .relative()
                     .flex()
                     .overflow_hidden()
-                    .child(scroller)
+                    .child(vlist)
                     .when_some(scrollbar, |el, bar| el.child(bar))
                     .into_any_element()
             };
@@ -836,9 +866,10 @@ pub fn render_diff_panel(
 /// Renders a crisp vertical scrollbar supporting BOTH click-to-jump and smooth thumb dragging.
 pub fn render_vertical_scrollbar(
     id: &'static str,
-    handle: &ScrollHandle,
+    list_handle: &UniformListScrollHandle,
     cx: &mut Context<MyGitApp>,
 ) -> Option<AnyElement> {
+    let handle = list_handle.0.borrow().base_handle.clone();
     let max_y = f32::from(handle.max_offset().y);
     let view_h = f32::from(handle.bounds().size.height);
     if max_y <= 1.0 || view_h <= 10.0 {
@@ -850,8 +881,8 @@ pub fn render_vertical_scrollbar(
     let travel = (view_h - thumb_h).max(1.0);
     let thumb_top = (scroll_y / max_y) * travel;
 
-    let handle_clone = handle.clone();
-    let bounds_top = f32::from(handle.bounds().origin.y);
+    let handle_clone = handle;
+    let bounds_top = f32::from(handle_clone.bounds().origin.y);
 
     Some(
         div()
@@ -948,7 +979,10 @@ fn render_hunk_actions(
                         .hover(|s| s.bg(Theme::bg_hover()))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.action_hunk(p2.clone(), h_idx, false, true, cx);
+                            this.dispatch_menu_action(
+                                MenuAction::DiscardHunk(p2.clone(), h_idx),
+                                cx,
+                            );
                         }))
                         .child("Discard"),
                 )
@@ -1008,11 +1042,14 @@ fn render_inline_line(
 
     div()
         .id(("diff-line", h_idx * 100_000 + l_idx))
-        .flex_shrink_0()
+        .w_full()
+        .h(px(22.0))
+        .line_height(px(22.0))
+        .font_family(Theme::mono_font())
+        .text_xs()
         .flex()
         .items_stretch()
-        .min_h(px(20.0))
-        .line_height(px(20.0))
+        .overflow_hidden()
         .cursor_text()
         .when_some(bg, |d, c| d.bg(c))
         .on_mouse_down(
@@ -1078,6 +1115,8 @@ fn render_inline_line(
                 .flex_1()
                 .min_w_0()
                 .pr(px(12.0))
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_color(Theme::text_primary())
                 .child(highlight_line(file_path, &line.text)),
         )
@@ -1128,12 +1167,14 @@ fn render_split_line(
 
     div()
         .id(("diff-sline", h_idx * 100_000 + l_idx))
-        .flex_shrink_0()
+        .w_full()
+        .h(px(22.0))
+        .line_height(px(22.0))
+        .font_family(Theme::mono_font())
+        .text_xs()
         .flex()
         .items_stretch()
-        .w_full()
-        .min_h(px(20.0))
-        .line_height(px(20.0))
+        .overflow_hidden()
         .cursor_text()
         .on_mouse_down(
             MouseButton::Left,
@@ -1186,6 +1227,8 @@ fn render_split_line(
                         .flex_1()
                         .min_w_0()
                         .px(px(8.0))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
                         .text_color(Theme::text_primary())
                         .child(highlight_line(file_path, left_text)),
                 ),
@@ -1215,6 +1258,8 @@ fn render_split_line(
                         .flex_1()
                         .min_w_0()
                         .px(px(8.0))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
                         .text_color(Theme::text_primary())
                         .child(highlight_line(file_path, right_text)),
                 ),

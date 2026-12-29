@@ -64,11 +64,13 @@ pub enum ActiveModal {
         base: TextField,
         pin: bool,
         active_field: usize,
+        popover_open: bool,
     },
     NewWorktree {
         branch: TextField,
         base: TextField,
         active_field: usize,
+        popover_open: bool,
     },
     RenameBranch {
         old_name: String,
@@ -258,12 +260,16 @@ pub fn render_modal(
             base,
             pin,
             active_field,
-        } => render_new_branch_dialog(name, base, *pin, *active_field, tab, cx).into_any_element(),
+            popover_open,
+        } => render_new_branch_dialog(name, base, *pin, *active_field, *popover_open, tab, cx)
+            .into_any_element(),
         ActiveModal::NewWorktree {
             branch,
             base,
             active_field,
-        } => render_new_worktree_dialog(branch, base, *active_field, tab, cx).into_any_element(),
+            popover_open,
+        } => render_new_worktree_dialog(branch, base, *active_field, *popover_open, tab, cx)
+            .into_any_element(),
         ActiveModal::RenameBranch { old_name, new_name } => {
             render_rename_branch_dialog(old_name, new_name, cx).into_any_element()
         }
@@ -343,11 +349,29 @@ pub fn render_modal(
                 this.close_modal(cx);
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_modal(cx);
+            }),
+        )
         .child(
             div()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_modal_popovers(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_modal_popovers(cx);
+                    }),
+                )
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -1248,6 +1272,7 @@ fn render_new_branch_dialog(
     base: &TextField,
     pin: bool,
     active_field: usize,
+    popover_open: bool,
     tab: Option<&RepoTabState>,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
@@ -1276,6 +1301,7 @@ fn render_new_branch_dialog(
                     "",
                     active_field == 0,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
                         this.set_modal_active_field(0, cx);
                         if ev.click_count >= 2 {
                             this.select_all_active_modal_text(cx);
@@ -1295,15 +1321,16 @@ fn render_new_branch_dialog(
                             "nb-base",
                             base,
                             active_field == 1,
+                            popover_open,
                             cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                this.set_modal_active_field(1, cx);
-                                if ev.click_count >= 2 {
-                                    this.select_all_active_modal_text(cx);
-                                }
+                                this.open_or_toggle_modal_start_point_popover(
+                                    ev.click_count >= 2,
+                                    cx,
+                                );
                             }),
                         ))
-                        .when(active_field == 1, |el| {
+                        .when(popover_open, |el| {
                             el.child(
                                 gpui::deferred(render_floating_start_point_popover(
                                     "nb-ref",
@@ -1348,6 +1375,7 @@ fn render_new_worktree_dialog(
     branch: &TextField,
     base: &TextField,
     active_field: usize,
+    popover_open: bool,
     tab: Option<&RepoTabState>,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
@@ -1375,6 +1403,7 @@ fn render_new_worktree_dialog(
                     "",
                     active_field == 0,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
                         this.set_modal_active_field(0, cx);
                         if ev.click_count >= 2 {
                             this.select_all_active_modal_text(cx);
@@ -1394,15 +1423,16 @@ fn render_new_worktree_dialog(
                             "nwt-base",
                             base,
                             active_field == 1,
+                            popover_open,
                             cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                this.set_modal_active_field(1, cx);
-                                if ev.click_count >= 2 {
-                                    this.select_all_active_modal_text(cx);
-                                }
+                                this.open_or_toggle_modal_start_point_popover(
+                                    ev.click_count >= 2,
+                                    cx,
+                                );
                             }),
                         ))
-                        .when(active_field == 1, |el| {
+                        .when(popover_open, |el| {
                             el.child(
                                 gpui::deferred(render_floating_start_point_popover(
                                     "nwt-ref",
@@ -1430,6 +1460,7 @@ fn render_select_input_box(
     id: &'static str,
     field: &TextField,
     focused: bool,
+    popover_open: bool,
     on_down: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -1468,7 +1499,7 @@ fn render_select_input_box(
             div()
                 .flex_shrink_0()
                 .text_color(Theme::text_muted())
-                .child(if focused { "▴" } else { "▾" }),
+                .child(if popover_open { "▴" } else { "▾" }),
         )
 }
 
@@ -1528,6 +1559,7 @@ fn render_floating_start_point_popover(
         .border_color(Theme::border())
         .shadow_lg()
         .overflow_y_scroll()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()

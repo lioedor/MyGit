@@ -52,10 +52,13 @@ fn main() {
             },
             move |window, cx| {
                 let view = cx.new(|cx| {
-                    // Auto-refresh ONLY the active tab when window regains foreground focus!
+                    // Auto-refresh ONLY the active tab when window regains foreground focus,
+                    // and dismiss transient floating overlays when window loses focus!
                     cx.observe_window_activation(window, |app: &mut MyGitApp, window, cx| {
                         if window.is_window_active() {
                             app.on_window_activated(cx);
+                        } else {
+                            app.on_window_deactivated(cx);
                         }
                     })
                     .detach();

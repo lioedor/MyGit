@@ -1,6 +1,6 @@
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, div, prelude::*, px,
 };
 
 use crate::git::types::{
@@ -8,7 +8,7 @@ use crate::git::types::{
     FileStatusItem,
 };
 use crate::state::workspace::{RepoTabState, SelectedWorkingFile};
-use crate::ui::app_view::{DragTarget, InlineInputTarget, MyGitApp};
+use crate::ui::app_view::{DragTarget, InlineInputTarget, MenuAction, MyGitApp};
 use crate::ui::diff_panel::{DiffActionMode, DiffSearchView, render_diff_panel};
 use crate::ui::text_input::render_text_field_content;
 use crate::ui::theme::{Theme, render_checkbox};
@@ -25,7 +25,7 @@ pub fn render_changes_view(
     diff_opts: DiffOptions,
     diff_search: DiffSearchView<'_>,
     focused_input: Option<InlineInputTarget>,
-    diff_scroll: &ScrollHandle,
+    diff_scroll: &UniformListScrollHandle,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let left_col = div()
@@ -142,7 +142,7 @@ pub fn render_changes_view(
                                     .hover(|s| s.bg(Theme::bg_hover()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.action_operation_abort(cx);
+                                        this.dispatch_menu_action(MenuAction::AbortOperation, cx);
                                     }))
                                     .child("Abort"),
                             ),

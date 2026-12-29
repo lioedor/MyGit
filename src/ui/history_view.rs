@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, div, prelude::*, px,
     uniform_list,
 };
 
@@ -72,7 +72,7 @@ pub fn render_history_view(
     diff_opts: DiffOptions,
     diff_search: DiffSearchView<'_>,
     focused_input: Option<InlineInputTarget>,
-    diff_scroll: &ScrollHandle,
+    diff_scroll: &UniformListScrollHandle,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let scope = tab.history_search_scope;

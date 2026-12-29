@@ -1,6 +1,6 @@
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, div, prelude::*, px,
 };
 
 use crate::git::types::{DiffOptions, FileChangeKind};
@@ -20,7 +20,7 @@ pub fn render_branch_diff_view(
     diff_opts: DiffOptions,
     diff_search: DiffSearchView<'_>,
     focused_input: Option<InlineInputTarget>,
-    diff_scroll: &ScrollHandle,
+    diff_scroll: &UniformListScrollHandle,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let compare_label = tab.effective_compare_label();

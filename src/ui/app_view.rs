@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, FocusHandle, Focusable, Image, ImageFormat, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    PathPromptOptions, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, img, point, prelude::*, px,
+    ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, WindowControlArea, div, point, prelude::*, px,
 };
 
 use crate::git::ops::{
@@ -137,7 +137,9 @@ pub enum MenuAction {
     StageFile(String),
     UnstageFile(String),
     DiscardFile(String, bool),
+    DiscardHunk(String, usize),
     RestoreFileFromRef(String, String),
+    AbortOperation,
     OpenFileInEditor(String),
     RevealFile(String),
     OpenFileHistory(String, FileInspectorTab),
@@ -182,8 +184,10 @@ pub struct MyGitApp {
     sha_col_width: f32,
     active_drag: Option<ActiveDrag>,
 
-    diff_scroll_handle: ScrollHandle,
+    diff_scroll_handle: UniformListScrollHandle,
     diff_selecting: bool,
+    last_drag_diff_line: Option<(usize, usize)>,
+    diff_load_seq: u64,
     diff_search_open: bool,
     diff_search: TextField,
     diff_search_cur: usize,
@@ -191,7 +195,6 @@ pub struct MyGitApp {
     running_task_label: Option<String>,
     running_pid_slot: ActivePidSlot,
     last_activation_refresh: Option<Instant>,
-    app_icon: Arc<Image>,
     context_menu: Option<ContextMenuState>,
     modal: Option<ActiveModal>,
     focused_inline_input: Option<InlineInputTarget>,
@@ -231,8 +234,10 @@ impl MyGitApp {
             next_tab_id: 1,
             cmd_drawer_open: false,
             active_drag: None,
-            diff_scroll_handle: ScrollHandle::new(),
+            diff_scroll_handle: UniformListScrollHandle::new(),
             diff_selecting: false,
+            last_drag_diff_line: None,
+            diff_load_seq: 0,
             diff_search_open: false,
             diff_search: TextField::default(),
             diff_search_cur: 0,
@@ -240,10 +245,6 @@ impl MyGitApp {
             running_task_label: None,
             running_pid_slot: Arc::new(Mutex::new(None)),
             last_activation_refresh: None,
-            app_icon: Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/mygit-icon-64.png").to_vec(),
-            )),
             context_menu: None,
             modal: None,
             focused_inline_input: None,
@@ -363,13 +364,49 @@ impl MyGitApp {
 
     fn reset_diff_scroll(&mut self) {
         self.diff_scroll_handle
+            .0
+            .borrow()
+            .base_handle
             .set_offset(point(px(0.0), px(0.0)));
         self.diff_selecting = false;
+        self.last_drag_diff_line = None;
         self.diff_search_cur = 0;
         self.diff_hunk_cursor = 0;
         if let Some(tab) = self.active_tab_mut() {
             tab.readonly_selected_lines.clear();
             tab.diff_selection_anchor = None;
+        }
+    }
+
+    /// Dismisses transient floating popups, context menus, and inline input focus on window blur.
+    pub fn on_window_deactivated(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.context_menu.take().is_some() {
+            changed = true;
+        }
+        if self.focused_inline_input.take().is_some() {
+            changed = true;
+        }
+        match self.modal.as_mut() {
+            Some(ActiveModal::NewBranch { popover_open, .. })
+            | Some(ActiveModal::NewWorktree { popover_open, .. }) => {
+                if *popover_open {
+                    *popover_open = false;
+                    changed = true;
+                }
+            }
+            Some(ActiveModal::CommandPalette { .. })
+            | Some(ActiveModal::BranchSearch { .. })
+            | Some(ActiveModal::CompareBasePicker { .. })
+            | Some(ActiveModal::RepoHealth { .. })
+            | Some(ActiveModal::Reflog { .. }) => {
+                self.modal = None;
+                changed = true;
+            }
+            _ => {}
+        }
+        if changed {
+            cx.notify();
         }
     }
 
@@ -402,13 +439,23 @@ impl MyGitApp {
         cx.notify();
     }
 
-    fn active_diff_result(&self) -> Option<&DiffResult> {
+    pub(crate) fn active_diff_result(&self) -> Option<&DiffResult> {
         let tab = self.active_tab()?;
         match &tab.view {
             ActiveView::LocalChanges => tab.working_diff.as_ref(),
             ActiveView::BranchDiff => tab.branch_diff_content.as_ref(),
             ActiveView::Commits => tab.commit_file_diff.as_ref(),
             ActiveView::Stash(_) => tab.stash_file_diff.as_ref(),
+        }
+    }
+
+    pub(crate) fn active_diff_selected_lines(&self) -> Option<&HashSet<(usize, usize)>> {
+        let tab = self.active_tab()?;
+        match &tab.view {
+            ActiveView::LocalChanges => Some(&tab.selected_diff_lines),
+            ActiveView::BranchDiff | ActiveView::Commits | ActiveView::Stash(_) => {
+                Some(&tab.readonly_selected_lines)
+            }
         }
     }
 
@@ -441,10 +488,8 @@ impl MyGitApp {
     }
 
     fn scroll_diff_to_visual_row(&self, visual_row: usize) {
-        let target_y = (visual_row as f32 * 20.0 - 80.0).max(0.0);
-        let max_y = f32::from(self.diff_scroll_handle.max_offset().y).max(0.0);
         self.diff_scroll_handle
-            .set_offset(point(px(0.0), px(-(target_y.min(max_y)))));
+            .scroll_to_item(visual_row, ScrollStrategy::Center);
     }
 
     pub fn open_diff_search(&mut self, cx: &mut Context<Self>) {
@@ -652,6 +697,9 @@ impl MyGitApp {
                 let new_top = (f32::from(ev.position.y) - track_top - grab_offset).clamp(0.0, travel);
                 let ratio = (new_top / travel).clamp(0.0, 1.0);
                 self.diff_scroll_handle
+                    .0
+                    .borrow()
+                    .base_handle
                     .set_offset(point(px(0.0), px(-(ratio * max_y))));
             }
         }
@@ -660,6 +708,7 @@ impl MyGitApp {
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
         self.diff_selecting = false;
+        self.last_drag_diff_line = None;
         if let Some(drag) = self.active_drag.take() {
             if !matches!(drag.target, DragTarget::DiffScrollbar { .. }) {
                 self.persist_session();
@@ -778,6 +827,8 @@ impl MyGitApp {
         let repo_path = tab.repo_path.clone();
         let diff_opts = self.diff_options();
         let sink = self.log_sink.clone();
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let seq = self.diff_load_seq;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -824,6 +875,9 @@ impl MyGitApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                if app.diff_load_seq != seq {
+                    return;
+                }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.working_diff_loading = false;
                     match out {
@@ -875,6 +929,8 @@ impl MyGitApp {
         let include_wt = tab.branch_diff_include_wt;
         let diff_opts = self.diff_options();
         let sink = self.log_sink.clone();
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let seq = self.diff_load_seq;
 
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -893,6 +949,9 @@ impl MyGitApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.diff_load_seq != seq {
+                    return;
+                }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if let Ok(d) = res {
                         tab.branch_diff_content = Some(d);
@@ -998,6 +1057,8 @@ impl MyGitApp {
             None
         };
         let single_sha = tab.selected_commit_shas[0].clone();
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let seq = self.diff_load_seq;
 
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1044,6 +1105,9 @@ impl MyGitApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.diff_load_seq != seq {
+                    return;
+                }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if let Ok((files, diff, meta)) = res {
                         tab.commit_files = files;
@@ -1060,6 +1124,100 @@ impl MyGitApp {
         .detach();
     }
 
+    /// Lightweight single-file diff reload when switching files inside the SAME commit/pair.
+    /// Avoids redundantly re-running `git show -s` and `git diff-tree` on every file click.
+    fn load_selected_commit_file_diff_only(&mut self, force_preview: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.selected_commit_shas.is_empty() {
+            return;
+        }
+        let Some(file) = tab
+            .commit_files
+            .get(tab.selected_commit_file_idx)
+            .or_else(|| tab.commit_files.first())
+        else {
+            return;
+        };
+        let file_path = file.path.clone();
+        let tab_id = tab.id;
+        let repo_path = tab.repo_path.clone();
+        let diff_opts = self.diff_options();
+        let sink = self.log_sink.clone();
+
+        let compare_pair = if tab.selected_commit_shas.len() == 2 {
+            let ordered: Vec<&str> = if let Some(results) = &tab.full_repo_search_results {
+                results.iter().map(|c| c.sha.as_str()).collect()
+            } else if tab.viewing_branch.is_some() {
+                tab.viewing_branch_commits
+                    .iter()
+                    .map(|c| c.sha.as_str())
+                    .collect()
+            } else {
+                tab.local_commits
+                    .iter()
+                    .chain(tab.baseline_commits.iter())
+                    .map(|c| c.sha.as_str())
+                    .collect()
+            };
+            let s0 = tab.selected_commit_shas[0].as_str();
+            let s1 = tab.selected_commit_shas[1].as_str();
+            let i0 = ordered.iter().position(|&s| s == s0).unwrap_or(0);
+            let i1 = ordered.iter().position(|&s| s == s1).unwrap_or(1);
+            let (newer, older) = if i0 <= i1 {
+                (s0.to_string(), s1.to_string())
+            } else {
+                (s1.to_string(), s0.to_string())
+            };
+            Some((older, newer))
+        } else {
+            None
+        };
+        let single_sha = tab.selected_commit_shas[0].clone();
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let seq = self.diff_load_seq;
+
+        cx.spawn(async move |this, cx| {
+            let diff = cx
+                .background_executor()
+                .spawn(async move {
+                    let runner = GitRunner::new(&repo_path, Some(sink));
+                    if let Some((older, newer)) = compare_pair {
+                        load_compare_commits_file_diff(
+                            &runner,
+                            &older,
+                            &newer,
+                            &file_path,
+                            diff_opts,
+                            force_preview,
+                        )
+                        .ok()
+                    } else {
+                        load_commit_file_diff(
+                            &runner,
+                            &single_sha,
+                            &file_path,
+                            diff_opts,
+                            force_preview,
+                        )
+                        .ok()
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.diff_load_seq != seq {
+                    return;
+                }
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.commit_file_diff = diff;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn load_stash_detail(&mut self, stash_ref: String, force_preview: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
@@ -1069,6 +1227,8 @@ impl MyGitApp {
         let file_idx = tab.selected_stash_file_idx;
         let diff_opts = self.diff_options();
         let sink = self.log_sink.clone();
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let seq = self.diff_load_seq;
 
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1088,6 +1248,9 @@ impl MyGitApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.diff_load_seq != seq {
+                    return;
+                }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if let Ok((files, diff)) = res {
                         tab.selected_stash_files = files;
@@ -1096,6 +1259,52 @@ impl MyGitApp {
                         }
                         tab.stash_file_diff = diff;
                     }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_selected_stash_file_diff_only(
+        &mut self,
+        stash_ref: String,
+        force_preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let Some(file) = tab
+            .selected_stash_files
+            .get(tab.selected_stash_file_idx)
+            .or_else(|| tab.selected_stash_files.first())
+        else {
+            return;
+        };
+        let file_path = file.path.clone();
+        let tab_id = tab.id;
+        let repo_path = tab.repo_path.clone();
+        let diff_opts = self.diff_options();
+        let sink = self.log_sink.clone();
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let seq = self.diff_load_seq;
+
+        cx.spawn(async move |this, cx| {
+            let diff = cx
+                .background_executor()
+                .spawn(async move {
+                    let runner = GitRunner::new(&repo_path, Some(sink));
+                    load_stash_file_diff(&runner, &stash_ref, &file_path, diff_opts, force_preview)
+                        .ok()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.diff_load_seq != seq {
+                    return;
+                }
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.stash_file_diff = diff;
                     cx.notify();
                 }
             });
@@ -1526,9 +1735,10 @@ impl MyGitApp {
         is_editable: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.diff_selecting {
+        if !self.diff_selecting || self.last_drag_diff_line == Some((h_idx, l_idx)) {
             return;
         }
+        self.last_drag_diff_line = Some((h_idx, l_idx));
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1696,7 +1906,7 @@ impl MyGitApp {
         if let Some(tab) = self.active_tab_mut() {
             tab.selected_commit_file_idx = idx;
         }
-        self.load_selected_commit_detail(false, cx);
+        self.load_selected_commit_file_diff_only(false, cx);
         cx.notify();
     }
 
@@ -1710,7 +1920,7 @@ impl MyGitApp {
             }
         });
         if let Some(r) = stash_ref {
-            self.load_stash_detail(r, false, cx);
+            self.load_selected_stash_file_diff_only(r, false, cx);
         }
         cx.notify();
     }
@@ -1932,6 +2142,7 @@ impl MyGitApp {
             base: TextField::new(default_base),
             pin: true,
             active_field: 0,
+            popover_open: false,
         });
         cx.notify();
     }
@@ -1946,6 +2157,7 @@ impl MyGitApp {
             branch: TextField::default(),
             base: TextField::new(default_base),
             active_field: 0,
+            popover_open: false,
         });
         cx.notify();
     }
@@ -2024,17 +2236,37 @@ impl MyGitApp {
         .detach();
     }
 
-    pub fn prompt_hard_reset(&mut self, target_ref: String, label: String, cx: &mut Context<Self>) {
+    pub fn prompt_confirm(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm_label: impl Into<String>,
+        danger: bool,
+        action: MenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
         self.modal = Some(ActiveModal::Confirm {
-            title: "确认执行 Hard Reset".to_string(),
-            message: format!(
-                "确定要将当前分支 Hard Reset 到 {label} 吗？\n所有未提交的工作区与暂存区改动将被永久丢弃。"
-            ),
-            confirm_label: "确认 Hard Reset".to_string(),
-            danger: true,
-            action: MenuAction::ResetToCommit(target_ref, ResetMode::Hard),
+            title: title.into(),
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            danger,
+            action,
         });
         cx.notify();
+    }
+
+    pub fn prompt_hard_reset(&mut self, target_ref: String, label: String, cx: &mut Context<Self>) {
+        self.prompt_confirm(
+            "确认执行 Hard Reset",
+            format!(
+                "确定要将当前分支 Hard Reset 到 {label} 吗？\n所有未提交的工作区与暂存区改动将被永久丢弃。"
+            ),
+            "确认 Hard Reset",
+            true,
+            MenuAction::ResetToCommit(target_ref, ResetMode::Hard),
+            cx,
+        );
     }
 
     pub fn open_reflog_modal(&mut self, cx: &mut Context<Self>) {
@@ -2222,24 +2454,91 @@ impl MyGitApp {
 
     pub fn set_modal_active_field(&mut self, idx: usize, cx: &mut Context<Self>) {
         match self.modal.as_mut() {
-            Some(ActiveModal::NewBranch { active_field, .. })
-            | Some(ActiveModal::NewWorktree { active_field, .. })
-            | Some(ActiveModal::CreateTag { active_field, .. }) => *active_field = idx,
+            Some(ActiveModal::NewBranch {
+                active_field,
+                popover_open,
+                ..
+            })
+            | Some(ActiveModal::NewWorktree {
+                active_field,
+                popover_open,
+                ..
+            }) => {
+                *active_field = idx;
+                if idx != 1 {
+                    *popover_open = false;
+                }
+            }
+            Some(ActiveModal::CreateTag { active_field, .. }) => *active_field = idx,
             _ => {}
         }
         cx.notify();
     }
 
+    pub fn open_or_toggle_modal_start_point_popover(
+        &mut self,
+        select_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.modal.as_mut() {
+            Some(ActiveModal::NewBranch {
+                base,
+                active_field,
+                popover_open,
+                ..
+            })
+            | Some(ActiveModal::NewWorktree {
+                base,
+                active_field,
+                popover_open,
+                ..
+            }) => {
+                if select_all {
+                    *active_field = 1;
+                    *popover_open = true;
+                    base.select_all();
+                } else if *active_field == 1 {
+                    *popover_open = !*popover_open;
+                } else {
+                    *active_field = 1;
+                    *popover_open = true;
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn dismiss_modal_popovers(&mut self, cx: &mut Context<Self>) {
+        match self.modal.as_mut() {
+            Some(ActiveModal::NewBranch { popover_open, .. })
+            | Some(ActiveModal::NewWorktree { popover_open, .. }) => {
+                if *popover_open {
+                    *popover_open = false;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn set_modal_base_ref(&mut self, ref_name: String, cx: &mut Context<Self>) {
         match self.modal.as_mut() {
             Some(ActiveModal::NewBranch {
-                base, active_field, ..
+                base,
+                active_field,
+                popover_open,
+                ..
             })
             | Some(ActiveModal::NewWorktree {
-                base, active_field, ..
+                base,
+                active_field,
+                popover_open,
+                ..
             }) => {
                 base.set_text(ref_name);
                 *active_field = 0;
+                *popover_open = false;
             }
             _ => {}
         }
@@ -3147,7 +3446,18 @@ impl MyGitApp {
             MenuAction::OpenInteractiveRebase(onto) => {
                 self.open_interactive_rebase_modal(onto, cx)
             }
-            MenuAction::PushBranch(b) => self.action_push_branch(b, cx),
+            MenuAction::PushBranch(b) => {
+                self.prompt_confirm(
+                    "确认推送分支 (--force-with-lease)",
+                    format!(
+                        "确定要将分支 '{b}' 以 --force-with-lease 推送到 origin 吗？\n如果远端分支已有改写，此操作将覆盖远端历史。"
+                    ),
+                    "确认 Push",
+                    true,
+                    MenuAction::PushBranch(b),
+                    cx,
+                );
+            }
             MenuAction::CheckoutBranch(b) => self.action_checkout_branch(b, cx),
             MenuAction::TogglePinBranch(k, n) => self.toggle_pin_branch(k, n, cx),
             MenuAction::SetBaseline(r) => {
@@ -3161,10 +3471,36 @@ impl MyGitApp {
             }
             MenuAction::OpenNewBranch(b) => self.open_new_branch_modal(b, cx),
             MenuAction::OpenRenameBranch(b) => self.open_rename_branch_modal(b, cx),
-            MenuAction::DeleteLocalBranch(b) => self.action_delete_local_branch(b, cx),
+            MenuAction::DeleteLocalBranch(b) => {
+                self.prompt_confirm(
+                    "确认删除本地分支",
+                    format!(
+                        "确定要强制删除本地分支 '{b}'（git branch -D）吗？\n该分支上尚未合并的提交将失去分支引用。"
+                    ),
+                    "确认删除分支",
+                    true,
+                    MenuAction::DeleteLocalBranch(b),
+                    cx,
+                );
+            }
             MenuAction::OpenNewWorktree(b) => self.open_new_worktree_modal(b, cx),
             MenuAction::SquashSelected => self.action_squash_selected(cx),
-            MenuAction::DropSelected => self.action_drop_selected(cx),
+            MenuAction::DropSelected => {
+                let cnt = self
+                    .active_tab()
+                    .map(|t| t.selected_commit_shas.len())
+                    .unwrap_or(1);
+                self.prompt_confirm(
+                    "确认丢弃提交 (Drop)",
+                    format!(
+                        "确定要从当前分支历史中永久丢弃选中的 {cnt} 条提交吗？\n（如有误操作可通过 Reflog 找回）"
+                    ),
+                    format!("确认 Drop ({cnt})"),
+                    true,
+                    MenuAction::DropSelected,
+                    cx,
+                );
+            }
             MenuAction::OpenReword(sha) => {
                 let current_title = self
                     .active_tab()
@@ -3184,6 +3520,10 @@ impl MyGitApp {
             MenuAction::CherryPickSha(sha) => self.action_cherry_pick(sha, cx),
             MenuAction::OpenCherryPickModal => self.open_cherry_pick_modal(cx),
             MenuAction::RevertCommit(sha) => self.action_revert_commit(sha, cx),
+            MenuAction::ResetToCommit(sha, ResetMode::Hard) => {
+                let short = sha[..sha.len().min(7)].to_string();
+                self.prompt_hard_reset(sha, short, cx);
+            }
             MenuAction::ResetToCommit(sha, mode) => self.action_reset_to_commit(sha, mode, cx),
             MenuAction::PromptHardReset(sha, short) => self.prompt_hard_reset(sha, short, cx),
             MenuAction::ExportCommitPatch(sha, short) => {
@@ -3198,7 +3538,19 @@ impl MyGitApp {
                 self.show_toast(format!("已复制: {txt}"), false, cx);
             }
             MenuAction::OpenWorktreeTab(p) => self.open_or_focus_repo_tab(p, cx),
-            MenuAction::RemoveWorktree(p) => self.action_remove_worktree(p, cx),
+            MenuAction::RemoveWorktree(p) => {
+                let display = p.display().to_string();
+                self.prompt_confirm(
+                    "确认移除 Worktree",
+                    format!(
+                        "确定要强制移除 Worktree 目录吗？\n{display}\n该目录中未提交的本地修改将被永久删除。"
+                    ),
+                    "确认移除 Worktree",
+                    true,
+                    MenuAction::RemoveWorktree(p),
+                    cx,
+                );
+            }
             MenuAction::OpenInTerminal(p) => {
                 if p.as_os_str().is_empty() {
                     return;
@@ -3218,11 +3570,68 @@ impl MyGitApp {
             MenuAction::CloseTab(idx) => self.close_tab(idx, cx),
             MenuAction::OpenNewStash => self.open_new_stash_modal(cx),
             MenuAction::StashApply(r, pop) => self.action_stash_apply(r, pop, cx),
-            MenuAction::StashDrop(r) => self.action_stash_drop(r, cx),
+            MenuAction::StashDrop(r) => {
+                self.prompt_confirm(
+                    "确认删除 Stash",
+                    format!("确定要永久丢弃 {r} 吗？删除后其中的暂存改动将无法直接恢复。"),
+                    "确认 Drop Stash",
+                    true,
+                    MenuAction::StashDrop(r),
+                    cx,
+                );
+            }
             MenuAction::StageFile(p) => self.action_stage_file(p, cx),
             MenuAction::UnstageFile(p) => self.action_unstage_file(p, cx),
-            MenuAction::DiscardFile(p, unt) => self.action_discard_file(p, unt, cx),
-            MenuAction::RestoreFileFromRef(r, p) => self.action_restore_file_from_ref(r, p, cx),
+            MenuAction::DiscardFile(p, unt) => {
+                let detail = if unt {
+                    format!("确定要永久删除未跟踪文件吗？\n{p}\n此操作不可撤销！")
+                } else {
+                    format!("确定要丢弃文件的所有未暂存改动吗？\n{p}\n未保存的本地修改将永久丢失。")
+                };
+                self.prompt_confirm(
+                    if unt { "确认删除未跟踪文件" } else { "确认丢弃文件改动 (Discard)" },
+                    detail,
+                    if unt { "确认删除" } else { "确认丢弃" },
+                    true,
+                    MenuAction::DiscardFile(p, unt),
+                    cx,
+                );
+            }
+            MenuAction::DiscardHunk(p, h_idx) => {
+                self.prompt_confirm(
+                    "确认丢弃代码块改动 (Discard Hunk)",
+                    format!("确定要丢弃 {p} 中第 {} 处 Hunk 的所有工作区改动吗？\n此操作不可撤销。", h_idx + 1),
+                    "确认丢弃 Hunk",
+                    true,
+                    MenuAction::DiscardHunk(p, h_idx),
+                    cx,
+                );
+            }
+            MenuAction::RestoreFileFromRef(r, p) => {
+                self.prompt_confirm(
+                    "确认覆盖本地文件",
+                    format!("确定要使用 {r} 中的版本覆盖当前工作区文件吗？\n{p}\n本地未提交修改将被覆盖。"),
+                    "确认恢复覆盖",
+                    true,
+                    MenuAction::RestoreFileFromRef(r, p),
+                    cx,
+                );
+            }
+            MenuAction::AbortOperation => {
+                let op_name = self
+                    .active_tab()
+                    .and_then(|t| t.status.operation.as_ref())
+                    .map(|o| o.kind.label())
+                    .unwrap_or("当前操作");
+                self.prompt_confirm(
+                    format!("确认中止 {op_name} (Abort)"),
+                    format!("确定要中止正在进行的 {op_name} 吗？\n已解决的冲突进度将被丢弃并回退到操作开始前的状态。"),
+                    "确认 Abort",
+                    true,
+                    MenuAction::AbortOperation,
+                    cx,
+                );
+            }
             MenuAction::OpenFileInEditor(rel) => {
                 if let Some(root) = self.active_tab().map(|t| t.repo_path.clone()) {
                     if let Err(e) = open_in_external_editor(&root.join(rel)) {
@@ -3252,6 +3661,23 @@ impl MyGitApp {
             MenuAction::OpenRepoModal => self.open_repo_modal(cx),
             MenuAction::OpenBranchSearch => self.open_branch_search_modal(cx),
             MenuAction::RefreshActiveTab => self.refresh_active_tab(cx),
+        }
+    }
+
+    /// Executes an already-confirmed dangerous action directly without re-prompting.
+    fn execute_confirmed_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        match action {
+            MenuAction::PushBranch(b) => self.action_push_branch(b, cx),
+            MenuAction::DeleteLocalBranch(b) => self.action_delete_local_branch(b, cx),
+            MenuAction::DropSelected => self.action_drop_selected(cx),
+            MenuAction::ResetToCommit(sha, mode) => self.action_reset_to_commit(sha, mode, cx),
+            MenuAction::RemoveWorktree(p) => self.action_remove_worktree(p, cx),
+            MenuAction::StashDrop(r) => self.action_stash_drop(r, cx),
+            MenuAction::DiscardFile(p, unt) => self.action_discard_file(p, unt, cx),
+            MenuAction::DiscardHunk(p, h_idx) => self.action_hunk(p, h_idx, false, true, cx),
+            MenuAction::RestoreFileFromRef(r, p) => self.action_restore_file_from_ref(r, p, cx),
+            MenuAction::AbortOperation => self.action_operation_abort(cx),
+            other => self.dispatch_menu_action(other, cx),
         }
     }
 
@@ -3895,7 +4321,7 @@ impl MyGitApp {
             }
             ActiveModal::Confirm { action, .. } => {
                 self.close_modal(cx);
-                self.dispatch_menu_action(action, cx);
+                self.execute_confirmed_action(action, cx);
             }
             ActiveModal::NewBranch { name, base, pin, .. } => {
                 let n = name.as_str().trim().to_string();
@@ -4065,6 +4491,18 @@ impl MyGitApp {
                 cx.notify();
                 return;
             }
+            if let Some(ActiveModal::NewBranch {
+                popover_open: true,
+                ..
+            })
+            | Some(ActiveModal::NewWorktree {
+                popover_open: true,
+                ..
+            }) = self.modal.as_mut()
+            {
+                self.dismiss_modal_popovers(cx);
+                return;
+            }
             if self.modal.is_some() {
                 self.modal = None;
             } else if self.diff_search_open {
@@ -4191,9 +4629,21 @@ impl MyGitApp {
             }
             if ks.key == "tab" {
                 match self.modal.as_mut() {
-                    Some(ActiveModal::NewBranch { active_field, .. })
-                    | Some(ActiveModal::NewWorktree { active_field, .. })
-                    | Some(ActiveModal::CreateTag { active_field, .. }) => {
+                    Some(ActiveModal::NewBranch {
+                        active_field,
+                        popover_open,
+                        ..
+                    })
+                    | Some(ActiveModal::NewWorktree {
+                        active_field,
+                        popover_open,
+                        ..
+                    }) => {
+                        *active_field = (*active_field + 1) % 2;
+                        *popover_open = *active_field == 1;
+                        cx.notify();
+                    }
+                    Some(ActiveModal::CreateTag { active_field, .. }) => {
                         *active_field = (*active_field + 1) % 2;
                         cx.notify();
                     }
@@ -4202,7 +4652,23 @@ impl MyGitApp {
                 return;
             }
             if let Some(field) = self.active_modal_text_mut() {
-                if field.handle_keystroke(ks, false, cx) != TextFieldKeyOutcome::Ignored {
+                let outcome = field.handle_keystroke(ks, false, cx);
+                if outcome != TextFieldKeyOutcome::Ignored {
+                    if outcome == TextFieldKeyOutcome::TextChanged {
+                        if let Some(ActiveModal::NewBranch {
+                            active_field: 1,
+                            popover_open,
+                            ..
+                        })
+                        | Some(ActiveModal::NewWorktree {
+                            active_field: 1,
+                            popover_open,
+                            ..
+                        }) = self.modal.as_mut()
+                        {
+                            *popover_open = true;
+                        }
+                    }
                     cx.notify();
                 }
             }
@@ -4307,6 +4773,7 @@ impl MyGitApp {
                 branch,
                 base,
                 active_field,
+                ..
             } => Some(if *active_field == 0 { branch } else { base }),
             ActiveModal::RenameBranch { new_name, .. } => Some(new_name),
             ActiveModal::CreateTag {
@@ -4469,7 +4936,7 @@ impl Render for MyGitApp {
         let is_max = window.is_maximized();
         let is_macos = cfg!(target_os = "macos");
         let macos_left_pad = if is_macos && !window.is_fullscreen() {
-            px(74.0)
+            px(78.0)
         } else {
             px(8.0)
         };
@@ -4487,7 +4954,7 @@ impl Render for MyGitApp {
             .items_stretch()
             .justify_between()
             .text_xs()
-            // Brand icon + Tabs + draggable empty strip (clipped so tabs never overlap right controls)
+            // Tabs + draggable empty strip (clipped so tabs never overlap right controls)
             .child(
                 div()
                     .flex_1()
@@ -4497,23 +4964,6 @@ impl Render for MyGitApp {
                     .flex()
                     .items_end()
                     .gap(px(2.0))
-                    .child(
-                        div()
-                            .h_full()
-                            .pb(px(5.0))
-                            .pl(px(2.0))
-                            .pr(px(8.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .window_control_area(WindowControlArea::Drag)
-                            .child(
-                                img(self.app_icon.clone())
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.0)),
-                            ),
-                    )
                     .children(self.tabs.iter().enumerate().map(|(i, t)| {
                         let is_active = i == self.active_tab_idx;
                         let dot_color = if t.status.operation.is_some() {
@@ -4624,14 +5074,26 @@ impl Render for MyGitApp {
                             }))
                             .child("+"),
                     )
-                    // Draggable titlebar blank region (double-click maximizes natively on Windows!)
+                    // Draggable titlebar blank region (double-click maximizes/restores on macOS & Windows)
                     .child(
                         div()
                             .id("titlebar-drag-area")
                             .flex_1()
                             .min_w(px(24.0))
                             .h_full()
-                            .window_control_area(WindowControlArea::Drag),
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                |ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count >= 2 {
+                                        cx.stop_propagation();
+                                        #[cfg(target_os = "macos")]
+                                        window.titlebar_double_click();
+                                        #[cfg(not(target_os = "macos"))]
+                                        window.zoom_window();
+                                    }
+                                },
+                            ),
                     ),
             )
             // Right tools + custom window controls (Min / Max / Close)
