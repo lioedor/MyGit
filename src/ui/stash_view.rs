@@ -20,6 +20,7 @@ pub fn render_stash_view(
     diff_opts: DiffOptions,
     diff_search: DiffSearchView<'_>,
     diff_scroll: &UniformListScrollHandle,
+    diff_hscroll_x: f32,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let entry = tab.stashes.iter().find(|s| s.reference == stash_ref);
@@ -225,6 +226,7 @@ pub fn render_stash_view(
         DiffActionMode::ReadOnly,
         &tab.readonly_selected_lines,
         diff_scroll,
+        diff_hscroll_x,
         Some(st.reference.clone()),
         "选择文件查看 Stash Diff",
         cx,

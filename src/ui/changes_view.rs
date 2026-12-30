@@ -26,6 +26,7 @@ pub fn render_changes_view(
     diff_search: DiffSearchView<'_>,
     focused_input: Option<InlineInputTarget>,
     diff_scroll: &UniformListScrollHandle,
+    diff_hscroll_x: f32,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let left_col = div()
@@ -510,6 +511,7 @@ pub fn render_changes_view(
             },
             &tab.selected_diff_lines,
             diff_scroll,
+            diff_hscroll_x,
             None,
             empty_hint,
             cx,
@@ -524,6 +526,7 @@ pub fn render_changes_view(
             },
             &tab.selected_diff_lines,
             diff_scroll,
+            diff_hscroll_x,
             None,
             empty_hint,
             cx,

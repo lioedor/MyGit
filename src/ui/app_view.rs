@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, WindowControlArea, div, point, prelude::*, px,
+    Anchor, ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions,
+    Pixels, Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, WindowControlArea, anchored, deferred, div, point, prelude::*,
+    px,
 };
 
 use crate::git::ops::{
@@ -39,7 +40,7 @@ use crate::git::types::{
 use crate::state::session::SessionConfig;
 use crate::state::workspace::{
     ActiveView, CompareBase, HistorySearchScope, RepoTabState, SelectedWorkingFile,
-    fetch_tab_refresh,
+    fetch_tab_secondary_refresh, fetch_tab_status,
 };
 use crate::ui::branch_diff_view::render_branch_diff_view;
 use crate::ui::changes_view::render_changes_view;
@@ -52,7 +53,7 @@ use crate::ui::overlays::{
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::stash_view::render_stash_view;
 use crate::ui::text_input::{TextField, TextFieldKeyOutcome};
-use crate::ui::theme::{Theme, is_light_mode, set_light_mode};
+use crate::ui::theme::{Theme, ThemeId, current_theme, is_light_mode, set_theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineInputTarget {
@@ -78,6 +79,13 @@ pub enum DragTarget {
         view_h: f32,
         thumb_h: f32,
         max_y: f32,
+        grab_offset: f32,
+    },
+    DiffHScrollbar {
+        track_left: f32,
+        view_w: f32,
+        thumb_w: f32,
+        max_x: f32,
         grab_offset: f32,
     },
 }
@@ -148,7 +156,7 @@ pub enum MenuAction {
     SetHistorySearchScope(HistorySearchScope),
     CopyDiffSelection,
     CopyDiffAll,
-    ToggleTheme,
+    SetTheme(ThemeId),
     ToggleLogDrawer,
     OpenRepoModal,
     OpenBranchSearch,
@@ -185,6 +193,7 @@ pub struct MyGitApp {
     active_drag: Option<ActiveDrag>,
 
     diff_scroll_handle: UniformListScrollHandle,
+    diff_hscroll_x: f32,
     diff_selecting: bool,
     last_drag_diff_line: Option<(usize, usize)>,
     diff_load_seq: u64,
@@ -195,6 +204,8 @@ pub struct MyGitApp {
     running_task_label: Option<String>,
     running_pid_slot: ActivePidSlot,
     last_activation_refresh: Option<Instant>,
+    hovered_tab_idx: Option<usize>,
+    theme_menu_open: bool,
     context_menu: Option<ContextMenuState>,
     modal: Option<ActiveModal>,
     focused_inline_input: Option<InlineInputTarget>,
@@ -212,7 +223,16 @@ impl Focusable for MyGitApp {
 impl MyGitApp {
     pub fn new(initial_paths: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
         let session = SessionConfig::load();
-        set_light_mode(session.light_mode);
+        let initial_theme = session
+            .theme_id
+            .as_deref()
+            .and_then(ThemeId::from_id_str)
+            .unwrap_or(if session.light_mode {
+                ThemeId::SoftPaper
+            } else {
+                ThemeId::NordMist
+            });
+        set_theme(initial_theme);
         let log_sink: CommandLogSink = Arc::new(Mutex::new(VecDeque::new()));
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -225,7 +245,7 @@ impl MyGitApp {
             commit_files_width: session.commit_files_width.clamp(180.0, 520.0),
             drawer_height: session.drawer_height.clamp(100.0, 500.0),
             author_col_width: session.author_col_width.clamp(80.0, 360.0),
-            age_col_width: session.age_col_width.clamp(60.0, 200.0),
+            age_col_width: session.age_col_width.clamp(118.0, 220.0),
             sha_col_width: session.sha_col_width.clamp(70.0, 180.0),
             session,
             log_sink,
@@ -235,6 +255,7 @@ impl MyGitApp {
             cmd_drawer_open: false,
             active_drag: None,
             diff_scroll_handle: UniformListScrollHandle::new(),
+            diff_hscroll_x: 0.0,
             diff_selecting: false,
             last_drag_diff_line: None,
             diff_load_seq: 0,
@@ -245,6 +266,8 @@ impl MyGitApp {
             running_task_label: None,
             running_pid_slot: Arc::new(Mutex::new(None)),
             last_activation_refresh: None,
+            hovered_tab_idx: None,
+            theme_menu_open: false,
             context_menu: None,
             modal: None,
             focused_inline_input: None,
@@ -323,6 +346,7 @@ impl MyGitApp {
         self.session.diff_ignore_whitespace = self.diff_ignore_whitespace;
         self.session.diff_full_context = self.diff_full_context;
         self.session.light_mode = is_light_mode();
+        self.session.theme_id = Some(current_theme().id_str().to_string());
         self.session.sidebar_width = self.sidebar_width;
         self.session.file_col_width = self.file_col_width;
         self.session.commits_top_height = self.commits_top_height;
@@ -368,6 +392,7 @@ impl MyGitApp {
             .borrow()
             .base_handle
             .set_offset(point(px(0.0), px(0.0)));
+        self.diff_hscroll_x = 0.0;
         self.diff_selecting = false;
         self.last_drag_diff_line = None;
         self.diff_search_cur = 0;
@@ -378,9 +403,41 @@ impl MyGitApp {
         }
     }
 
+    pub(crate) fn diff_hscroll_x(&self) -> f32 {
+        self.diff_hscroll_x
+    }
+
+    pub(crate) fn scroll_diff_horizontal(
+        &mut self,
+        delta_x: f32,
+        max_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next = (self.diff_hscroll_x + delta_x).clamp(0.0, max_x.max(0.0));
+        if (next - self.diff_hscroll_x).abs() > 0.25 {
+            self.diff_hscroll_x = next;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_diff_hscroll_x(&mut self, value: f32, max_x: f32, cx: &mut Context<Self>) {
+        let next = value.clamp(0.0, max_x.max(0.0));
+        if (next - self.diff_hscroll_x).abs() > 0.25 {
+            self.diff_hscroll_x = next;
+            cx.notify();
+        }
+    }
+
     /// Dismisses transient floating popups, context menus, and inline input focus on window blur.
     pub fn on_window_deactivated(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        if self.hovered_tab_idx.take().is_some() {
+            changed = true;
+        }
+        if self.theme_menu_open {
+            self.theme_menu_open = false;
+            changed = true;
+        }
         if self.context_menu.take().is_some() {
             changed = true;
         }
@@ -410,14 +467,14 @@ impl MyGitApp {
         }
     }
 
-    /// Silently refreshes ONLY the active tab when MyGit regains foreground focus (1.5s cooldown).
+    /// Silently refreshes ONLY the active tab when MyGit regains foreground focus (300ms debounce).
     pub fn on_window_activated(&mut self, cx: &mut Context<Self>) {
         if self.running_task_label.is_some() || self.tabs.is_empty() {
             return;
         }
         let now = Instant::now();
         if let Some(last) = self.last_activation_refresh {
-            if now.duration_since(last) < Duration::from_millis(1500) {
+            if now.duration_since(last) < Duration::from_millis(300) {
                 return;
             }
         }
@@ -577,10 +634,20 @@ impl MyGitApp {
         .detach();
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        set_light_mode(!is_light_mode());
+    pub fn set_app_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
+        set_theme(theme);
+        self.theme_menu_open = false;
         self.persist_session();
         cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = if is_light_mode() {
+            ThemeId::NordMist
+        } else {
+            ThemeId::SoftPaper
+        };
+        self.set_app_theme(next, cx);
     }
 
     // =========================================================================
@@ -644,7 +711,7 @@ impl MyGitApp {
             DragTarget::ColAuthor => self.author_col_width,
             DragTarget::ColAge => self.age_col_width,
             DragTarget::ColSha => self.sha_col_width,
-            DragTarget::DiffScrollbar { .. } => 0.0,
+            DragTarget::DiffScrollbar { .. } | DragTarget::DiffHScrollbar { .. } => 0.0,
         };
         self.active_drag = Some(ActiveDrag {
             target,
@@ -681,7 +748,7 @@ impl MyGitApp {
                 self.author_col_width = (drag.start_size - dx).clamp(80.0, 360.0);
             }
             DragTarget::ColAge => {
-                self.age_col_width = (drag.start_size - dx).clamp(60.0, 200.0);
+                self.age_col_width = (drag.start_size - dx).clamp(118.0, 220.0);
             }
             DragTarget::ColSha => {
                 self.sha_col_width = (drag.start_size - dx).clamp(70.0, 180.0);
@@ -696,11 +763,22 @@ impl MyGitApp {
                 let travel = (view_h - thumb_h).max(1.0);
                 let new_top = (f32::from(ev.position.y) - track_top - grab_offset).clamp(0.0, travel);
                 let ratio = (new_top / travel).clamp(0.0, 1.0);
-                self.diff_scroll_handle
-                    .0
-                    .borrow()
-                    .base_handle
-                    .set_offset(point(px(0.0), px(-(ratio * max_y))));
+                let handle = self.diff_scroll_handle.0.borrow().base_handle.clone();
+                let cur_x = handle.offset().x;
+                handle.set_offset(point(cur_x, px(-(ratio * max_y))));
+            }
+            DragTarget::DiffHScrollbar {
+                track_left,
+                view_w,
+                thumb_w,
+                max_x,
+                grab_offset,
+            } => {
+                let travel = (view_w - thumb_w).max(1.0);
+                let new_left =
+                    (f32::from(ev.position.x) - track_left - grab_offset).clamp(0.0, travel);
+                let ratio = (new_left / travel).clamp(0.0, 1.0);
+                self.diff_hscroll_x = (ratio * max_x).clamp(0.0, max_x.max(0.0));
             }
         }
         cx.notify();
@@ -710,7 +788,10 @@ impl MyGitApp {
         self.diff_selecting = false;
         self.last_drag_diff_line = None;
         if let Some(drag) = self.active_drag.take() {
-            if !matches!(drag.target, DragTarget::DiffScrollbar { .. }) {
+            if !matches!(
+                drag.target,
+                DragTarget::DiffScrollbar { .. } | DragTarget::DiffHScrollbar { .. }
+            ) {
                 self.persist_session();
             }
             cx.notify();
@@ -739,14 +820,84 @@ impl MyGitApp {
     // =========================================================================
     // Active-Tab-Only Refresh & Lazy Diff Loaders
     // =========================================================================
+    /// Two-phase streaming refresh with single-flight coalescing:
+    /// - Phase 1 runs ONLY `git status` and updates `Local Changes` immediately.
+    /// - Phase 2 runs branches / worktrees / stashes / commits / branch diff in parallel.
+    /// - Clicking Refresh while a refresh is already running NEVER discards the in-flight result
+    ///   and NEVER piles up duplicate concurrent git queries; instead it coalesces into one follow-up.
     pub fn refresh_active_tab(&mut self, cx: &mut Context<Self>) {
+        self.refresh_active_tab_status(cx);
+        self.refresh_active_tab_secondary(cx);
+    }
+
+    /// Phase 1: Fast single-flight working-tree status refresh (`Local Changes` updates first).
+    pub fn refresh_active_tab_status(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        tab.refresh_seq += 1;
-        tab.loading = true;
+        if tab.status_refresh_in_flight {
+            tab.status_refresh_pending = true;
+            return;
+        }
+        tab.status_refresh_in_flight = true;
+        tab.status_refresh_pending = false;
         let tab_id = tab.id;
-        let seq = tab.refresh_seq;
+        let repo_path = tab.repo_path.clone();
+        let sink = self.log_sink.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fetch_tab_status(repo_path, sink) })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let is_active = app.active_tab().map(|t| t.id) == Some(tab_id);
+                let mut run_followup = false;
+                let mut reload_working_diff = false;
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.status_refresh_in_flight = false;
+                    run_followup = tab.status_refresh_pending;
+                    tab.status_refresh_pending = false;
+                    match result {
+                        Ok(status) => {
+                            tab.apply_status_update(status);
+                            if is_active && tab.view == ActiveView::LocalChanges {
+                                reload_working_diff = true;
+                            }
+                        }
+                        Err(e) => {
+                            tab.loading = false;
+                            tab.last_error = Some(e.to_string());
+                            app.show_toast(format!("状态刷新失败: {e}"), true, cx);
+                        }
+                    }
+                }
+                if reload_working_diff {
+                    app.load_selected_working_detail(false, cx);
+                }
+                cx.notify();
+                if run_followup && app.active_tab().map(|t| t.id) == Some(tab_id) {
+                    app.refresh_active_tab_status(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Phase 2: Single-flight parallel refresh for branches, commits, worktrees, stashes, and branch diff.
+    fn refresh_active_tab_secondary(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.full_refresh_in_flight {
+            tab.full_refresh_pending = true;
+            return;
+        }
+        tab.full_refresh_in_flight = true;
+        tab.full_refresh_pending = false;
+        let tab_id = tab.id;
         let repo_path = tab.repo_path.clone();
         let pref_base = tab.baseline_ref.clone();
         let cmp_override = match &tab.branch_diff_base {
@@ -755,37 +906,45 @@ impl MyGitApp {
         };
         let include_wt = tab.branch_diff_include_wt;
         let base_limit = tab.baseline_limit;
+        let wt_paths: HashSet<String> = tab
+            .status
+            .staged
+            .iter()
+            .chain(tab.status.unstaged.iter())
+            .map(|f| f.path.clone())
+            .collect();
         let sink = self.log_sink.clone();
-
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    fetch_tab_refresh(
+                    fetch_tab_secondary_refresh(
                         repo_path,
                         pref_base,
                         cmp_override,
                         include_wt,
                         base_limit,
+                        wt_paths,
                         sink,
                     )
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                let is_active = app.active_tab().map(|t| t.id) == Some(tab_id);
+                let mut run_followup = false;
+                let mut reload_secondary_detail = false;
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    if tab.refresh_seq != seq {
-                        return;
-                    }
+                    tab.full_refresh_in_flight = false;
+                    run_followup = tab.full_refresh_pending;
+                    tab.full_refresh_pending = false;
                     match result {
                         Ok(payload) => {
-                            tab.apply_refresh(payload);
-                            let is_active = app.active_tab().map(|t| t.id) == Some(tab_id);
-                            app.persist_session();
-                            if is_active {
-                                app.load_active_view_detail(false, cx);
+                            tab.apply_secondary_refresh(payload);
+                            if is_active && tab.view != ActiveView::LocalChanges {
+                                reload_secondary_detail = true;
                             }
                         }
                         Err(e) => {
@@ -794,7 +953,14 @@ impl MyGitApp {
                             app.show_toast(format!("刷新失败: {e}"), true, cx);
                         }
                     }
-                    cx.notify();
+                }
+                app.persist_session();
+                if reload_secondary_detail {
+                    app.load_active_view_detail(false, cx);
+                }
+                cx.notify();
+                if run_followup && app.active_tab().map(|t| t.id) == Some(tab_id) {
+                    app.refresh_active_tab_secondary(cx);
                 }
             });
         })
@@ -1416,7 +1582,9 @@ impl MyGitApp {
     fn switch_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.tabs.len() && idx != self.active_tab_idx {
             self.active_tab_idx = idx;
+            self.hovered_tab_idx = None;
             self.context_menu = None;
+            self.theme_menu_open = false;
             self.focused_inline_input = None;
             self.reset_diff_scroll();
             self.persist_session();
@@ -1443,11 +1611,15 @@ impl MyGitApp {
 
     pub fn set_active_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
         self.reset_diff_scroll();
+        let switched_to_changes = view == ActiveView::LocalChanges;
         if let Some(tab) = self.active_tab_mut() {
             tab.view = view;
             tab.selected_diff_lines.clear();
         }
         self.focused_inline_input = None;
+        if switched_to_changes {
+            self.refresh_active_tab_status(cx);
+        }
         self.load_active_view_detail(false, cx);
         cx.notify();
     }
@@ -1464,6 +1636,7 @@ impl MyGitApp {
 
     pub fn set_diff_split_mode(&mut self, split: bool, cx: &mut Context<Self>) {
         self.diff_split_mode = split;
+        self.diff_hscroll_x = 0.0;
         self.persist_session();
         cx.notify();
     }
@@ -1608,6 +1781,8 @@ impl MyGitApp {
             })
             .collect();
 
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -1777,6 +1952,8 @@ impl MyGitApp {
             disabled: false,
             action: MenuAction::CopyDiffAll,
         });
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -2782,6 +2959,8 @@ impl MyGitApp {
             }
         }
 
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -2968,6 +3147,8 @@ impl MyGitApp {
             action: MenuAction::CopyText(c.sha),
         });
 
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -3009,6 +3190,8 @@ impl MyGitApp {
                 action: MenuAction::RemoveWorktree(wt.path),
             },
         ];
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -3046,6 +3229,8 @@ impl MyGitApp {
                 action: MenuAction::StashDrop(stash_ref),
             },
         ];
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -3125,6 +3310,8 @@ impl MyGitApp {
             disabled: false,
             action: MenuAction::CopyText(path),
         });
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -3187,6 +3374,8 @@ impl MyGitApp {
                 action: MenuAction::RestoreFileFromRef(base_ref, path),
             },
         ];
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -3238,6 +3427,8 @@ impl MyGitApp {
                 action: MenuAction::CopyText(path),
             },
         ];
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -3286,6 +3477,8 @@ impl MyGitApp {
                 action: MenuAction::CloseTab(tab_idx),
             },
         ];
+        self.hovered_tab_idx = None;
+        self.theme_menu_open = false;
         self.context_menu = Some(ContextMenuState {
             position: pos,
             items,
@@ -3393,11 +3586,33 @@ impl MyGitApp {
             ),
             (
                 "Theme",
-                format!(
-                    "Switch to {} Theme",
-                    if is_light_mode() { "Dark" } else { "Light" }
-                ),
-                MenuAction::ToggleTheme,
+                "主题：柔纸浅色 (暖白护眼)".to_string(),
+                MenuAction::SetTheme(ThemeId::SoftPaper),
+            ),
+            (
+                "Theme",
+                "主题：青瓷护眼 (柔绿舒缓)".to_string(),
+                MenuAction::SetTheme(ThemeId::SageMist),
+            ),
+            (
+                "Theme",
+                "主题：清澈浅色 (极简白)".to_string(),
+                MenuAction::SetTheme(ThemeId::ClassicLight),
+            ),
+            (
+                "Theme",
+                "主题：暮色柔灰 (低对比蓝灰)".to_string(),
+                MenuAction::SetTheme(ThemeId::NordMist),
+            ),
+            (
+                "Theme",
+                "主题：暖棕护眼 (低蓝光夜读)".to_string(),
+                MenuAction::SetTheme(ThemeId::WarmDusk),
+            ),
+            (
+                "Theme",
+                "主题：深邃暗夜 (经典深色)".to_string(),
+                MenuAction::SetTheme(ThemeId::ClassicDark),
             ),
             (
                 "View",
@@ -3653,7 +3868,7 @@ impl MyGitApp {
             MenuAction::SetHistorySearchScope(sc) => self.set_history_search_scope(sc, cx),
             MenuAction::CopyDiffSelection => self.copy_active_diff(false, cx),
             MenuAction::CopyDiffAll => self.copy_active_diff(true, cx),
-            MenuAction::ToggleTheme => self.toggle_theme(cx),
+            MenuAction::SetTheme(t) => self.set_app_theme(t, cx),
             MenuAction::ToggleLogDrawer => {
                 self.cmd_drawer_open = !self.cmd_drawer_open;
                 cx.notify();
@@ -4477,6 +4692,8 @@ impl MyGitApp {
 
         if ks.key == "escape" {
             self.context_menu = None;
+            self.theme_menu_open = false;
+            self.hovered_tab_idx = None;
             if let Some(ActiveModal::InteractiveRebase {
                 editing_message: true,
                 ..
@@ -4550,7 +4767,7 @@ impl MyGitApp {
             return;
         }
 
-        if ks.key == "f5" {
+        if ks.key == "f5" || (ctrl && ks.key.eq_ignore_ascii_case("r") && self.modal.is_none()) {
             self.refresh_active_tab(cx);
             return;
         }
@@ -4936,7 +5153,7 @@ impl Render for MyGitApp {
         let is_max = window.is_maximized();
         let is_macos = cfg!(target_os = "macos");
         let macos_left_pad = if is_macos && !window.is_fullscreen() {
-            px(78.0)
+            px(92.0)
         } else {
             px(8.0)
         };
@@ -4974,14 +5191,35 @@ impl Render for MyGitApp {
                             None
                         };
                         let branch_opt = t.status.display_branch_opt();
+                        let tip_title = t.title.clone();
+                        let tip_branch = branch_opt.clone();
+                        let tip_path = t.repo_path.display().to_string();
+                        let tip_changes = t.status.total_changes();
+                        let is_linked_wt = t
+                            .worktrees
+                            .iter()
+                            .find(|w| same_path(&w.path, &t.repo_path))
+                            .is_some_and(|w| !w.is_main);
+                        let wt_count = t.worktrees.len();
+                        let tip_wt = if is_linked_wt {
+                            format!("Linked Worktree（共 {wt_count} 个 Worktree）")
+                        } else if wt_count > 1 {
+                            format!("主仓库（共 {wt_count} 个 Worktree）")
+                        } else {
+                            "Git 仓库".to_string()
+                        };
                         let grp: SharedString = format!("tab-grp-{i}").into();
+                        let is_hovered = self.hovered_tab_idx == Some(i)
+                            && self.context_menu.is_none()
+                            && self.modal.is_none()
+                            && !self.theme_menu_open;
                         div()
                             .id(("repo-tab", i))
+                            .relative()
                             .group(grp.clone())
-                            .min_w(px(72.0))
-                            .max_w(px(220.0))
+                            .min_w(px(64.0))
+                            .max_w(px(180.0))
                             .flex_shrink(1.0)
-                            .overflow_hidden()
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded_t(px(6.0))
@@ -4989,6 +5227,17 @@ impl Render for MyGitApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if this.hovered_tab_idx != Some(i) {
+                                        this.hovered_tab_idx = Some(i);
+                                        cx.notify();
+                                    }
+                                } else if this.hovered_tab_idx == Some(i) {
+                                    this.hovered_tab_idx = None;
+                                    cx.notify();
+                                }
+                            }))
                             .when(is_active, |s| {
                                 s.bg(Theme::bg_content())
                                     .border_t_1()
@@ -5034,15 +5283,6 @@ impl Render for MyGitApp {
                                     .truncate()
                                     .child(SharedString::from(t.title.clone())),
                             )
-                            .when_some(branch_opt, |el, br| {
-                                el.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(Theme::text_subtle())
-                                        .child(SharedString::from(br)),
-                                )
-                            })
                             .child(
                                 div()
                                     .id(("tab-close", i))
@@ -5057,6 +5297,97 @@ impl Render for MyGitApp {
                                     }))
                                     .child("×"),
                             )
+                            .when(is_hovered, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_full()
+                                        .pt(px(4.0))
+                                        .child(
+                                            deferred(
+                                                anchored()
+                                                    .anchor(Anchor::TopLeft)
+                                                    .child(
+                                                        div()
+                                                            .max_w(px(420.0))
+                                                            .px(px(10.0))
+                                                            .py(px(7.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(Theme::bg_card())
+                                                            .border_1()
+                                                            .border_color(Theme::border())
+                                                            .shadow_lg()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(3.0))
+                                                            .text_xs()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                Theme::text_primary(),
+                                                                            )
+                                                                            .child(SharedString::from(
+                                                                                tip_title.clone(),
+                                                                            )),
+                                                                    )
+                                                                    .when_some(
+                                                                        tip_branch.clone(),
+                                                                        |d, br| {
+                                                                            d.child(
+                                                                                div()
+                                                                                    .px(px(5.0))
+                                                                                    .py(px(1.0))
+                                                                                    .rounded(px(3.0))
+                                                                                    .bg(Theme::accent_soft())
+                                                                                    .text_color(
+                                                                                        Theme::accent(),
+                                                                                    )
+                                                                                    .child(
+                                                                                        SharedString::from(
+                                                                                            br,
+                                                                                        ),
+                                                                                    ),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(Theme::text_muted())
+                                                                    .child(SharedString::from(
+                                                                        if tip_changes > 0 {
+                                                                            format!(
+                                                                                "{} · {} 个未提交改动",
+                                                                                tip_wt, tip_changes
+                                                                            )
+                                                                        } else {
+                                                                            tip_wt.clone()
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(Theme::mono_font())
+                                                                    .text_color(Theme::text_subtle())
+                                                                    .child(SharedString::from(
+                                                                        tip_path.clone(),
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .with_priority(30),
+                                        ),
+                                )
+                            })
                     }))
                     .child(
                         div()
@@ -5115,14 +5446,38 @@ impl Render for MyGitApp {
                                     .py(px(3.0))
                                     .rounded(px(5.0))
                                     .cursor_pointer()
-                                    .text_color(Theme::text_muted())
-                                    .hover(|h| {
-                                        h.bg(Theme::bg_hover()).text_color(Theme::text_primary())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .when(self.theme_menu_open, |s| {
+                                        s.bg(Theme::accent_soft()).text_color(Theme::accent())
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_theme(cx);
-                                    }))
-                                    .child(if light { "☾" } else { "☀" }),
+                                    .when(!self.theme_menu_open, |s| {
+                                        s.text_color(Theme::text_muted()).hover(|h| {
+                                            h.bg(Theme::bg_hover())
+                                                .text_color(Theme::text_primary())
+                                        })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.hovered_tab_idx = None;
+                                            this.context_menu = None;
+                                            this.theme_menu_open = !this.theme_menu_open;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(9.0))
+                                            .h(px(9.0))
+                                            .rounded_full()
+                                            .bg(Theme::accent())
+                                            .border_1()
+                                            .border_color(Theme::border()),
+                                    )
+                                    .child(if light { "浅" } else { "深" }),
                             )
                             .child(
                                 div()
@@ -5131,14 +5486,22 @@ impl Render for MyGitApp {
                                     .py(px(3.0))
                                     .rounded(px(5.0))
                                     .cursor_pointer()
-                                    .text_color(Theme::text_muted())
+                                    .text_color(if active_tab.is_some_and(|t| t.is_refreshing()) {
+                                        Theme::accent()
+                                    } else {
+                                        Theme::text_muted()
+                                    })
                                     .hover(|h| {
                                         h.bg(Theme::bg_hover()).text_color(Theme::text_primary())
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_active_tab(cx);
                                     }))
-                                    .child("⟳"),
+                                    .child(if active_tab.is_some_and(|t| t.is_refreshing()) {
+                                        "⟳ 刷新中"
+                                    } else {
+                                        "⟳"
+                                    }),
                             )
                             .child(
                                 div()
@@ -5247,6 +5610,7 @@ impl Render for MyGitApp {
             current_idx: search_cur,
         };
         let body = if let Some(tab) = active_tab {
+            let diff_hscroll_x = self.diff_hscroll_x;
             let main_view = match &tab.view {
                 ActiveView::LocalChanges => render_changes_view(
                     tab,
@@ -5256,6 +5620,7 @@ impl Render for MyGitApp {
                     diff_search_view,
                     self.focused_inline_input,
                     &diff_scroll,
+                    diff_hscroll_x,
                     cx,
                 )
                 .into_any_element(),
@@ -5267,6 +5632,7 @@ impl Render for MyGitApp {
                     diff_search_view,
                     self.focused_inline_input,
                     &diff_scroll,
+                    diff_hscroll_x,
                     cx,
                 )
                 .into_any_element(),
@@ -5282,6 +5648,7 @@ impl Render for MyGitApp {
                     diff_search_view,
                     self.focused_inline_input,
                     &diff_scroll,
+                    diff_hscroll_x,
                     cx,
                 )
                 .into_any_element(),
@@ -5293,6 +5660,7 @@ impl Render for MyGitApp {
                     diff_opts,
                     diff_search_view,
                     &diff_scroll,
+                    diff_hscroll_x,
                     cx,
                 )
                 .into_any_element(),
@@ -5605,13 +5973,137 @@ impl Render for MyGitApp {
                     .child(SharedString::from(right_status)),
             );
 
-        // Root shell: handles clicking outside inline inputs (blur!), drag resize, and overlays
+        // Root shell: handles native menu bar actions, blur, drag resize, and overlays
         div()
             .size_full()
             .relative()
             .bg(Theme::bg_base())
             .text_color(Theme::text_primary())
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &crate::OpenRepo, _, cx| {
+                this.open_repo_modal(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::CloseActiveTab, _, cx| {
+                if !this.tabs.is_empty() {
+                    this.close_tab(this.active_tab_idx, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::RefreshRepo, _, cx| {
+                this.refresh_active_tab(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenInTerminal, _, cx| {
+                if let Some(p) = this.active_tab().map(|t| t.repo_path.clone()) {
+                    this.dispatch_menu_action(MenuAction::OpenInTerminal(p), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::RevealInFinder, _, cx| {
+                if let Some(p) = this.active_tab().map(|t| t.repo_path.clone()) {
+                    this.dispatch_menu_action(MenuAction::RevealPath(p), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::FindInDiff, _, cx| {
+                this.open_diff_search(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::NextDiffHunk, _, cx| {
+                this.jump_diff_hunk(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::PrevDiffHunk, _, cx| {
+                this.jump_diff_hunk(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::CopyDiffSelection, _, cx| {
+                this.copy_active_diff(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::CopyDiffAll, _, cx| {
+                this.copy_active_diff(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchLocalChanges, _, cx| {
+                this.set_active_view(ActiveView::LocalChanges, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchBranchDiff, _, cx| {
+                this.set_active_view(ActiveView::BranchDiff, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SwitchCommits, _, cx| {
+                this.view_head_commits(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleDiffSplit, _, cx| {
+                this.set_diff_split_mode(!this.diff_split_mode, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleIgnoreWhitespace, _, cx| {
+                this.toggle_diff_ignore_whitespace(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleFullContext, _, cx| {
+                this.toggle_diff_full_context(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleLogDrawer, _, cx| {
+                this.cmd_drawer_open = !this.cmd_drawer_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleTheme, _, cx| {
+                this.toggle_theme(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ThemeSoftPaper, _, cx| {
+                this.set_app_theme(ThemeId::SoftPaper, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ThemeSageMist, _, cx| {
+                this.set_app_theme(ThemeId::SageMist, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ThemeClassicLight, _, cx| {
+                this.set_app_theme(ThemeId::ClassicLight, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ThemeNordMist, _, cx| {
+                this.set_app_theme(ThemeId::NordMist, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ThemeWarmDusk, _, cx| {
+                this.set_app_theme(ThemeId::WarmDusk, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::ThemeClassicDark, _, cx| {
+                this.set_app_theme(ThemeId::ClassicDark, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenCommandPalette, _, cx| {
+                this.open_command_palette(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::FetchPruneAll, _, cx| {
+                this.action_fetch_prune_all(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::PullRebase, _, cx| {
+                this.action_pull_rebase(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewBranch, _, cx| {
+                this.open_new_branch_modal(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewWorktree, _, cx| {
+                this.open_new_worktree_modal(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SearchBranches, _, cx| {
+                this.open_branch_search_modal(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewStash, _, cx| {
+                this.open_new_stash_modal(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenReflog, _, cx| {
+                this.open_reflog_modal(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenRepoHealth, _, cx| {
+                this.open_repo_health_modal(cx);
+            }))
+            .on_action(cx.listener(|_, _: &crate::MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &crate::ZoomWindow, window, _| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|this, _: &crate::PrevTab, _, cx| {
+                if this.tabs.len() > 1 {
+                    let prev = (this.active_tab_idx + this.tabs.len() - 1) % this.tabs.len();
+                    this.switch_tab(prev, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::NextTab, _, cx| {
+                if this.tabs.len() > 1 {
+                    let next = (this.active_tab_idx + 1) % this.tabs.len();
+                    this.switch_tab(next, cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -5642,6 +6134,130 @@ impl Render for MyGitApp {
             .child(body)
             .when_some(drawer, |el, d| el.child(d))
             .child(status_bar)
+            .when(self.theme_menu_open, |el| {
+                let active_t = current_theme();
+                let right_offset = if is_macos { px(120.0) } else { px(250.0) };
+                el.child(
+                    div()
+                        .id("theme-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.theme_menu_open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.theme_menu_open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("theme-menu-card")
+                                .absolute()
+                                .top(px(40.0))
+                                .right(right_offset)
+                                .w(px(236.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(Theme::bg_card())
+                                .border_1()
+                                .border_color(Theme::border())
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .text_xs()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(4.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(Theme::text_muted())
+                                        .child("外观主题（温和护眼色系）"),
+                                )
+                                .children(ThemeId::ALL.into_iter().enumerate().map(|(idx, tid)| {
+                                    let is_cur = tid == active_t;
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .when(idx == 3, |d| {
+                                            d.child(
+                                                div()
+                                                    .my(px(4.0))
+                                                    .h(px(1.0))
+                                                    .bg(Theme::border_subtle()),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("theme-opt", idx))
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .when(is_cur, |s| {
+                                                    s.bg(Theme::accent_soft())
+                                                        .text_color(Theme::accent())
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                })
+                                                .when(!is_cur, |s| {
+                                                    s.text_color(Theme::text_primary())
+                                                        .hover(|h| h.bg(Theme::bg_hover()))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_app_theme(tid, cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(14.0))
+                                                                .h(px(14.0))
+                                                                .rounded_full()
+                                                                .bg(tid.swatch_bg())
+                                                                .border_1()
+                                                                .border_color(Theme::border())
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(6.0))
+                                                                        .h(px(6.0))
+                                                                        .rounded_full()
+                                                                        .bg(tid.swatch_accent()),
+                                                                ),
+                                                        )
+                                                        .child(tid.label()),
+                                                )
+                                                .when(is_cur, |s| s.child("✓")),
+                                        )
+                                })),
+                        ),
+                )
+            })
             .when_some(self.context_menu.clone(), |el, menu| {
                 el.child(render_context_menu(&menu, cx))
             })

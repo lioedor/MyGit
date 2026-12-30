@@ -23,7 +23,7 @@ fn default_author_col_width() -> f32 {
     140.0
 }
 fn default_age_col_width() -> f32 {
-    100.0
+    136.0
 }
 fn default_sha_col_width() -> f32 {
     102.0
@@ -52,6 +52,8 @@ pub struct SessionConfig {
     pub diff_full_context: bool,
     #[serde(default)]
     pub light_mode: bool,
+    #[serde(default)]
+    pub theme_id: Option<String>,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_file_col_width")]
@@ -82,6 +84,7 @@ impl Default for SessionConfig {
             diff_ignore_whitespace: false,
             diff_full_context: false,
             light_mode: false,
+            theme_id: None,
             sidebar_width: default_sidebar_width(),
             file_col_width: default_file_col_width(),
             commits_top_height: default_commits_top_height(),

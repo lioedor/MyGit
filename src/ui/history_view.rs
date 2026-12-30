@@ -73,6 +73,7 @@ pub fn render_history_view(
     diff_search: DiffSearchView<'_>,
     focused_input: Option<InlineInputTarget>,
     diff_scroll: &UniformListScrollHandle,
+    diff_hscroll_x: f32,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let scope = tab.history_search_scope;
@@ -279,6 +280,7 @@ pub fn render_history_view(
                                 .w(px(age_w))
                                 .flex_shrink_0()
                                 .px(px(6.0))
+                                .font_family(Theme::mono_font())
                                 .whitespace_nowrap()
                                 .text_right()
                                 .truncate()
@@ -555,7 +557,7 @@ pub fn render_history_view(
                         .whitespace_nowrap()
                         .text_right()
                         .truncate()
-                        .child("Age"),
+                        .child("Date"),
                 )
                 .child(render_col_resizer("col-res-sha", DragTarget::ColSha, cx))
                 .child(
@@ -995,6 +997,7 @@ pub fn render_history_view(
                                 DiffActionMode::ReadOnly,
                                 &tab.readonly_selected_lines,
                                 diff_scroll,
+                                diff_hscroll_x,
                                 None,
                                 "选择文件查看 Diff",
                                 cx,

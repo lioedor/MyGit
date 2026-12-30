@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    MouseMoveEvent, ParentElement, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
     UniformListScrollHandle, div, point, prelude::*, px, uniform_list,
 };
 
@@ -45,6 +45,7 @@ pub fn render_diff_panel(
     mode: DiffActionMode,
     selected_lines: &HashSet<(usize, usize)>,
     scroll_handle: &UniformListScrollHandle,
+    diff_hscroll_x: f32,
     header_extra: Option<String>,
     empty_label: &str,
     cx: &mut Context<MyGitApp>,
@@ -709,15 +710,38 @@ pub fn render_diff_panel(
                 }
 
                 let mut row_map: Vec<DiffRowRef> = Vec::new();
+                let mut max_line_chars: usize = 0;
                 for (h_idx, hunk) in hunks.iter().enumerate() {
                     if show_hunk_headers {
                         row_map.push(DiffRowRef::HunkHeader(h_idx));
                     }
-                    for l_idx in 0..hunk.lines.len() {
+                    for (l_idx, line) in hunk.lines.iter().enumerate() {
+                        let len = line.text.chars().count();
+                        if len > max_line_chars {
+                            max_line_chars = len;
+                        }
                         row_map.push(DiffRowRef::CodeLine(h_idx, l_idx));
                     }
                 }
                 let total_rows = row_map.len();
+
+                // Synchronized sticky-gutter horizontal scrolling:
+                // - In Split mode, Left & Right halves ALWAYS stay 50% / 50% of the visible viewport!
+                // - Line numbers & hunk actions stay sticky; only code content scrolls horizontally!
+                let view_w = f32::from(scroll_handle.0.borrow().base_handle.bounds().size.width);
+                let visible_code_w = if view_w > 40.0 {
+                    if split_mode {
+                        (view_w * 0.5 - 54.0).max(80.0)
+                    } else {
+                        (view_w - 130.0).max(120.0)
+                    }
+                } else {
+                    400.0
+                };
+                let content_code_w = (max_line_chars as f32 * 7.4 + 28.0).max(visible_code_w);
+                let max_hscroll_x = (content_code_w - visible_code_w).max(0.0);
+                let hscroll_x = diff_hscroll_x.clamp(0.0, max_hscroll_x);
+
                 let mode_for_list = mode.clone();
                 let search_q_list = search_q;
 
@@ -739,6 +763,7 @@ pub fn render_diff_panel(
                             .active_diff_selected_lines()
                             .cloned()
                             .unwrap_or_default();
+                        let cur_hscroll = this.diff_hscroll_x().clamp(0.0, max_hscroll_x);
 
                         // Snapshot only the visible slice references (at most ~50 rows)
                         let visible_entries: Vec<_> = range
@@ -802,6 +827,7 @@ pub fn render_diff_panel(
                                             is_sel,
                                             is_search_hit,
                                             is_active_match,
+                                            cur_hscroll,
                                             cx,
                                         )
                                         .into_any_element(),
@@ -817,6 +843,7 @@ pub fn render_diff_panel(
                                             is_sel,
                                             is_search_hit,
                                             is_active_match,
+                                            cur_hscroll,
                                             cx,
                                         )
                                         .into_any_element(),
@@ -834,17 +861,52 @@ pub fn render_diff_panel(
                 .min_w_0()
                 .bg(Theme::bg_content());
 
-                let scrollbar = render_vertical_scrollbar("diff-vbar", scroll_handle, cx);
+                let vscrollbar = render_vertical_scrollbar("diff-vbar", scroll_handle, cx);
+                let hscrollbar = render_horizontal_scrollbar(
+                    "diff-hbar",
+                    scroll_handle,
+                    hscroll_x,
+                    max_hscroll_x,
+                    visible_code_w,
+                    cx,
+                );
 
                 div()
+                    .id("diff-viewport-shell")
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .relative()
                     .flex()
+                    .flex_col()
                     .overflow_hidden()
-                    .child(vlist)
-                    .when_some(scrollbar, |el, bar| el.child(bar))
+                    .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                        if max_hscroll_x <= 0.5 {
+                            return;
+                        }
+                        let pd = ev.delta.pixel_delta(px(22.0));
+                        let dx = if f32::from(pd.x).abs() > 0.1 {
+                            f32::from(pd.x)
+                        } else if ev.modifiers.shift && f32::from(pd.y).abs() > 0.1 {
+                            f32::from(pd.y)
+                        } else {
+                            0.0
+                        };
+                        if dx.abs() > 0.1 {
+                            this.scroll_diff_horizontal(-dx, max_hscroll_x, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .relative()
+                            .flex()
+                            .overflow_hidden()
+                            .child(vlist)
+                            .when_some(vscrollbar, |el, bar| el.child(bar)),
+                    )
+                    .when_some(hscrollbar, |el, bar| el.child(bar))
                     .into_any_element()
             };
 
@@ -905,7 +967,8 @@ pub fn render_vertical_scrollbar(
                     } else {
                         let new_top = (rel_y - thumb_h * 0.5).clamp(0.0, travel);
                         let ratio = (new_top / travel).clamp(0.0, 1.0);
-                        handle_clone.set_offset(point(px(0.0), px(-(ratio * max_y))));
+                        let cur_x = handle_clone.offset().x;
+                        handle_clone.set_offset(point(cur_x, px(-(ratio * max_y))));
                         thumb_h * 0.5
                     };
                     this.start_drag(
@@ -928,6 +991,78 @@ pub fn render_vertical_scrollbar(
                     .right(px(2.0))
                     .top(px(thumb_top))
                     .h(px(thumb_h))
+                    .rounded(px(4.0))
+                    .bg(Theme::scrollbar_thumb()),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders a crisp horizontal scrollbar supporting click-to-jump and smooth thumb dragging
+/// for sticky-gutter synchronized code scrolling in both Inline and Split Diff modes.
+pub fn render_horizontal_scrollbar(
+    id: &'static str,
+    list_handle: &UniformListScrollHandle,
+    scroll_x: f32,
+    max_x: f32,
+    visible_code_w: f32,
+    cx: &mut Context<MyGitApp>,
+) -> Option<AnyElement> {
+    let bounds = list_handle.0.borrow().base_handle.bounds();
+    let track_w = f32::from(bounds.size.width);
+    if max_x <= 1.0 || track_w <= 20.0 {
+        return None;
+    }
+    let total_code_w = visible_code_w + max_x;
+    let thumb_w = ((visible_code_w / total_code_w) * track_w).clamp(36.0, track_w);
+    let travel = (track_w - thumb_w).max(1.0);
+    let thumb_left = (scroll_x.clamp(0.0, max_x) / max_x) * travel;
+    let bounds_left = f32::from(bounds.origin.x);
+
+    Some(
+        div()
+            .id(id)
+            .h(px(12.0))
+            .w_full()
+            .flex_shrink_0()
+            .relative()
+            .bg(Theme::scrollbar_track())
+            .border_t_1()
+            .border_color(Theme::border_subtle())
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let rel_x = (f32::from(ev.position.x) - bounds_left).clamp(0.0, track_w);
+                    let grab_offset = if rel_x >= thumb_left && rel_x <= thumb_left + thumb_w {
+                        rel_x - thumb_left
+                    } else {
+                        let new_left = (rel_x - thumb_w * 0.5).clamp(0.0, travel);
+                        let ratio = (new_left / travel).clamp(0.0, 1.0);
+                        this.set_diff_hscroll_x(ratio * max_x, max_x, cx);
+                        thumb_w * 0.5
+                    };
+                    this.start_drag(
+                        DragTarget::DiffHScrollbar {
+                            track_left: bounds_left,
+                            view_w: track_w,
+                            thumb_w,
+                            max_x,
+                            grab_offset,
+                        },
+                        ev.position,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .bottom(px(2.0))
+                    .left(px(thumb_left))
+                    .w(px(thumb_w))
                     .rounded(px(4.0))
                     .bg(Theme::scrollbar_thumb()),
             )
@@ -1019,6 +1154,7 @@ fn render_inline_line(
     is_sel: bool,
     is_search_hit: bool,
     is_active_match: bool,
+    hscroll_x: f32,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let bg = if is_sel {
@@ -1114,11 +1250,15 @@ fn render_inline_line(
             div()
                 .flex_1()
                 .min_w_0()
-                .pr(px(12.0))
-                .whitespace_nowrap()
                 .overflow_hidden()
-                .text_color(Theme::text_primary())
-                .child(highlight_line(file_path, &line.text)),
+                .child(
+                    div()
+                        .ml(px(-hscroll_x))
+                        .pr(px(16.0))
+                        .whitespace_nowrap()
+                        .text_color(Theme::text_primary())
+                        .child(highlight_line(file_path, &line.text)),
+                ),
         )
 }
 
@@ -1132,6 +1272,7 @@ fn render_split_line(
     is_sel: bool,
     is_search_hit: bool,
     is_active_match: bool,
+    hscroll_x: f32,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let old_no = line.old_line.map(|n| n.to_string()).unwrap_or_default();
@@ -1226,11 +1367,15 @@ fn render_split_line(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(8.0))
-                        .whitespace_nowrap()
                         .overflow_hidden()
-                        .text_color(Theme::text_primary())
-                        .child(highlight_line(file_path, left_text)),
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .ml(px(-hscroll_x))
+                                .whitespace_nowrap()
+                                .text_color(Theme::text_primary())
+                                .child(highlight_line(file_path, left_text)),
+                        ),
                 ),
         )
         .child(
@@ -1257,11 +1402,15 @@ fn render_split_line(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(8.0))
-                        .whitespace_nowrap()
                         .overflow_hidden()
-                        .text_color(Theme::text_primary())
-                        .child(highlight_line(file_path, right_text)),
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .ml(px(-hscroll_x))
+                                .whitespace_nowrap()
+                                .text_color(Theme::text_primary())
+                                .child(highlight_line(file_path, right_text)),
+                        ),
                 ),
         )
 }

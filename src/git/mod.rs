@@ -263,11 +263,15 @@ mod tests {
         let sub = dir.path().join("untracked_sub");
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("inside.txt"), "hello\n").unwrap();
+        // Individual untracked file at repo root should still appear directly
+        fs::write(dir.path().join("loose_untracked.txt"), "hi\n").unwrap();
 
         let status = load_status(&runner).unwrap();
-        // `--untracked-files=all` expands untracked subfolders into individual files
-        assert!(status.unstaged.iter().any(|f| f.path == "untracked_sub/inside.txt"));
-        // And clicking a genuine nested directory/subrepo path still never triggers Windows Os Error 5
+        // `--untracked-files=normal` keeps brand-new untracked dirs collapsed (huge-repo safe)
+        // while still listing loose untracked files individually
+        assert!(status.unstaged.iter().any(|f| f.path == "untracked_sub/"));
+        assert!(status.unstaged.iter().any(|f| f.path == "loose_untracked.txt"));
+        // Clicking an untracked directory never triggers Windows Os Error 5
         let diff = load_working_file_diff(
             &runner,
             "untracked_sub/",
@@ -279,8 +283,9 @@ mod tests {
         .unwrap();
         assert!(matches!(diff, DiffResult::Directory { .. }));
 
-        // Clean untracked dir and test Fork batch interactive rebase plan + 2-commit compare
+        // Clean untracked entries and test Fork batch interactive rebase plan + 2-commit compare
         fs::remove_dir_all(&sub).unwrap();
+        fs::remove_file(dir.path().join("loose_untracked.txt")).unwrap();
         create_branch(&runner, "feat/batch", "dev").unwrap();
 
         fs::write(dir.path().join("f1.txt"), "1\n").unwrap();

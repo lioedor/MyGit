@@ -4,13 +4,14 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::git::query::{
-    detect_default_baseline, load_ahead_behind, load_branch_diff_files, load_branches,
-    load_commit_stack, load_stashes, load_status, load_worktrees,
+    detect_default_baseline, detect_repo_health, load_ahead_behind, load_branch_diff_files,
+    load_branches, load_commit_stack, load_stashes, load_status_fast, load_worktrees,
+    resolve_git_dir,
 };
 use crate::git::runner::{CommandLogSink, GitRunner};
 use crate::git::types::{
     BranchDiffFile, BranchList, CommitDetailMeta, CommitFileStat, CommitInfo, ConflictFileData,
-    DiffResult, RepoSearchKind, StashEntry, StatusSnapshot, WorktreeInfo,
+    DiffResult, RepoHealth, RepoSearchKind, StashEntry, StatusSnapshot, WorktreeInfo,
 };
 use crate::state::session::RepoPrefs;
 use crate::ui::text_input::TextField;
@@ -81,9 +82,10 @@ pub enum CompareBase {
     },
 }
 
-/// Snapshot loaded off the UI thread for the currently active tab.
-pub struct TabRefreshPayload {
-    pub status: StatusSnapshot,
+/// Secondary metadata snapshot loaded in parallel off the UI thread (Phase 2),
+/// so `Local Changes` updates immediately from `load_status_fast` without waiting.
+pub struct TabSecondaryPayload {
+    pub health: RepoHealth,
     pub branches: BranchList,
     pub worktrees: Vec<WorktreeInfo>,
     pub stashes: Vec<StashEntry>,
@@ -101,8 +103,11 @@ pub struct RepoTabState {
     pub id: u64,
     pub repo_path: PathBuf,
     pub title: String,
-    pub refresh_seq: u64,
     pub loading: bool,
+    pub status_refresh_in_flight: bool,
+    pub status_refresh_pending: bool,
+    pub full_refresh_in_flight: bool,
+    pub full_refresh_pending: bool,
 
     pub status: StatusSnapshot,
     pub branches: BranchList,
@@ -185,8 +190,11 @@ impl RepoTabState {
             id,
             repo_path,
             title,
-            refresh_seq: 0,
             loading: true,
+            status_refresh_in_flight: false,
+            status_refresh_pending: false,
+            full_refresh_in_flight: false,
+            full_refresh_pending: false,
             status: StatusSnapshot::default(),
             branches: BranchList::default(),
             worktrees: Vec::new(),
@@ -284,44 +292,88 @@ impl RepoTabState {
         }
     }
 
-    pub fn apply_refresh(&mut self, payload: TabRefreshPayload) {
+    pub fn is_refreshing(&self) -> bool {
+        self.status_refresh_in_flight || self.full_refresh_in_flight
+    }
+
+    /// Applies Phase 1 fast working-tree status immediately so Local Changes never waits
+    /// on branches / commits / branch diff queries.
+    pub fn apply_status_update(&mut self, mut status: StatusSnapshot) {
         self.loading = false;
         self.last_error = None;
-        self.status = payload.status;
-        self.branches = payload.branches;
-        self.worktrees = payload.worktrees;
-        self.stashes = payload.stashes;
-        self.baseline_ref = payload.baseline_ref;
-        self.baseline_ahead = payload.baseline_ahead;
-        self.baseline_behind = payload.baseline_behind;
-        self.local_commits = payload.local_commits;
-        self.baseline_commits = payload.baseline_commits;
-        self.has_more_baseline = payload.has_more_baseline;
-        self.branch_diff_files = payload.branch_diff_files;
-        self.ensure_default_pins();
+        // Preserve previously detected repo health until Phase 2 refreshes it
+        status.health = self.status.health.clone();
+        self.status = status;
 
-        // Auto-select conflict file if mid-operation with conflicts
-        if !self.status.conflicts.is_empty() {
-            let keep = matches!(
-                &self.selected_working_file,
-                Some(SelectedWorkingFile::Conflict(p))
-                    if self.status.conflicts.iter().any(|c| &c.path == p)
-            );
-            if !keep {
-                self.selected_working_file = Some(SelectedWorkingFile::Conflict(
-                    self.status.conflicts[0].path.clone(),
-                ));
+        // Keep Branch Diff working-tree dirty indicators in sync immediately
+        if !self.branch_diff_files.is_empty() {
+            let wt_paths: HashSet<&str> = self
+                .status
+                .staged
+                .iter()
+                .chain(self.status.unstaged.iter())
+                .map(|f| f.path.as_str())
+                .collect();
+            for f in &mut self.branch_diff_files {
+                f.in_working_tree = wt_paths.contains(f.path.as_str());
             }
-        } else if self.selected_working_file.is_none() {
-            if let Some(f) = self.status.unstaged.first() {
+        }
+
+        // Validate current working file selection against fresh status
+        let selection_still_valid = match &self.selected_working_file {
+            Some(SelectedWorkingFile::Conflict(p)) => {
+                self.status.conflicts.iter().any(|c| &c.path == p)
+            }
+            Some(SelectedWorkingFile::Staged(p)) => {
+                self.status.conflicts.is_empty() && self.status.staged.iter().any(|f| &f.path == p)
+            }
+            Some(SelectedWorkingFile::Unstaged { path, .. }) => {
+                self.status.conflicts.is_empty()
+                    && self.status.unstaged.iter().any(|f| &f.path == path)
+            }
+            None => false,
+        };
+
+        if !selection_still_valid {
+            if let Some(c) = self.status.conflicts.first() {
+                self.selected_working_file = Some(SelectedWorkingFile::Conflict(c.path.clone()));
+            } else if let Some(f) = self.status.unstaged.first() {
                 self.selected_working_file = Some(SelectedWorkingFile::Unstaged {
                     path: f.path.clone(),
                     untracked: f.kind == crate::git::types::FileChangeKind::Untracked,
                 });
             } else if let Some(f) = self.status.staged.first() {
                 self.selected_working_file = Some(SelectedWorkingFile::Staged(f.path.clone()));
+            } else {
+                self.selected_working_file = None;
+                self.working_diff = None;
+                self.active_conflict = None;
             }
         }
+        self.ensure_default_pins();
+    }
+
+    /// Applies Phase 2 secondary metadata (branches, worktrees, stashes, commits, branch diff).
+    pub fn apply_secondary_refresh(&mut self, payload: TabSecondaryPayload) {
+        self.loading = false;
+        self.last_error = None;
+        self.status.health = payload.health;
+        self.branches = payload.branches;
+        self.worktrees = payload.worktrees;
+        self.stashes = payload.stashes;
+        self.baseline_ref = payload.baseline_ref;
+        if self.baseline_ref.is_some() {
+            self.baseline_ahead = payload.baseline_ahead;
+            self.baseline_behind = payload.baseline_behind;
+        } else {
+            self.baseline_ahead = self.status.ahead;
+            self.baseline_behind = self.status.behind;
+        }
+        self.local_commits = payload.local_commits;
+        self.baseline_commits = payload.baseline_commits;
+        self.has_more_baseline = payload.has_more_baseline;
+        self.branch_diff_files = payload.branch_diff_files;
+        self.ensure_default_pins();
 
         // Ensure valid commit selection
         let all_shas: HashSet<&str> = self
@@ -354,20 +406,48 @@ impl RepoTabState {
     }
 }
 
-/// Runs all lightweight read-only refresh queries for a single active tab on a background thread.
-pub fn fetch_tab_refresh(
+/// Phase 1: Ultra-fast working tree status refresh (single `git status` command).
+pub fn fetch_tab_status(repo_path: PathBuf, log_sink: CommandLogSink) -> Result<StatusSnapshot> {
+    let runner = GitRunner::new(&repo_path, Some(log_sink));
+    load_status_fast(&runner)
+}
+
+/// Phase 2: Runs secondary read-only refresh queries IN PARALLEL off the UI thread.
+pub fn fetch_tab_secondary_refresh(
     repo_path: PathBuf,
     preferred_baseline: Option<String>,
     compare_override: Option<String>,
     include_wt_in_branch_diff: bool,
     baseline_limit: usize,
+    wt_paths: HashSet<String>,
     log_sink: CommandLogSink,
-) -> Result<TabRefreshPayload> {
+) -> Result<TabSecondaryPayload> {
     let runner = GitRunner::new(&repo_path, Some(log_sink));
-    let status = load_status(&runner)?;
-    let branches = load_branches(&runner)?;
-    let worktrees = load_worktrees(&runner)?;
-    let stashes = load_stashes(&runner)?;
+
+    // Step A: Run branches, worktrees, stashes, and repo health in parallel.
+    // If preferred_baseline is already known, also run commits + ahead/behind + branch_diff right away!
+    let (branches_res, worktrees, stashes, health) = std::thread::scope(|s| {
+        let r_br = runner.clone();
+        let r_wt = runner.clone();
+        let r_st = runner.clone();
+        let r_hl = runner.clone();
+
+        let h_br = s.spawn(move || load_branches(&r_br));
+        let h_wt = s.spawn(move || load_worktrees(&r_wt).unwrap_or_default());
+        let h_st = s.spawn(move || load_stashes(&r_st).unwrap_or_default());
+        let h_hl = s.spawn(move || {
+            let gd = resolve_git_dir(&r_hl);
+            detect_repo_health(&r_hl, gd.as_deref())
+        });
+
+        (
+            h_br.join().expect("branches thread panicked"),
+            h_wt.join().expect("worktrees thread panicked"),
+            h_st.join().expect("stashes thread panicked"),
+            h_hl.join().expect("health thread panicked"),
+        )
+    });
+    let branches = branches_res?;
 
     let baseline_ref = preferred_baseline
         .filter(|b| {
@@ -376,31 +456,46 @@ pub fn fetch_tab_refresh(
         })
         .or_else(|| detect_default_baseline(&runner, &branches));
 
-    let (baseline_ahead, baseline_behind) = baseline_ref
-        .as_deref()
-        .map(|b| load_ahead_behind(&runner, b))
-        .unwrap_or((status.ahead, status.behind));
-
-    let (local_commits, baseline_commits, has_more_baseline) =
-        load_commit_stack(&runner, baseline_ref.as_deref(), baseline_limit)?;
-
-    let wt_paths: HashSet<String> = status
-        .staged
-        .iter()
-        .chain(status.unstaged.iter())
-        .map(|f| f.path.clone())
-        .collect();
-
     let effective_compare = compare_override.or_else(|| baseline_ref.clone());
-    let branch_diff_files = if let Some(cmp) = effective_compare.as_deref() {
-        load_branch_diff_files(&runner, cmp, include_wt_in_branch_diff, &wt_paths)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
 
-    Ok(TabRefreshPayload {
-        status,
+    // Step B: Run ahead/behind, commit stack, and branch diff files in parallel!
+    let ((baseline_ahead, baseline_behind), commits_res, branch_diff_files) =
+        std::thread::scope(|s| {
+            let r_ab = runner.clone();
+            let r_cm = runner.clone();
+            let r_bd = runner.clone();
+            let base_ab = baseline_ref.clone();
+            let base_cm = baseline_ref.clone();
+            let cmp_bd = effective_compare.clone();
+            let wt_ref = &wt_paths;
+
+            let h_ab = s.spawn(move || {
+                base_ab
+                    .as_deref()
+                    .map(|b| load_ahead_behind(&r_ab, b))
+                    .unwrap_or((0, 0))
+            });
+            let h_cm = s.spawn(move || load_commit_stack(&r_cm, base_cm.as_deref(), baseline_limit));
+            let h_bd = s.spawn(move || {
+                if let Some(cmp) = cmp_bd.as_deref() {
+                    load_branch_diff_files(&r_bd, cmp, include_wt_in_branch_diff, wt_ref)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            });
+
+            (
+                h_ab.join().expect("ahead/behind thread panicked"),
+                h_cm.join().expect("commits thread panicked"),
+                h_bd.join().expect("branch_diff thread panicked"),
+            )
+        });
+
+    let (local_commits, baseline_commits, has_more_baseline) = commits_res?;
+
+    Ok(TabSecondaryPayload {
+        health,
         branches,
         worktrees,
         stashes,

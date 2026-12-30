@@ -13,7 +13,49 @@ use gpui::{
 use crate::git::rebase_seq::handle_internal_editor_if_requested;
 use crate::ui::app_view::MyGitApp;
 
-gpui::actions!(mygit, [Quit]);
+gpui::actions!(
+    mygit,
+    [
+        Quit,
+        OpenRepo,
+        CloseActiveTab,
+        RefreshRepo,
+        OpenInTerminal,
+        RevealInFinder,
+        CopyDiffSelection,
+        CopyDiffAll,
+        FindInDiff,
+        NextDiffHunk,
+        PrevDiffHunk,
+        SwitchLocalChanges,
+        SwitchBranchDiff,
+        SwitchCommits,
+        ToggleDiffSplit,
+        ToggleIgnoreWhitespace,
+        ToggleFullContext,
+        ToggleLogDrawer,
+        ToggleTheme,
+        ThemeSoftPaper,
+        ThemeSageMist,
+        ThemeClassicLight,
+        ThemeNordMist,
+        ThemeWarmDusk,
+        ThemeClassicDark,
+        OpenCommandPalette,
+        FetchPruneAll,
+        PullRebase,
+        NewBranch,
+        NewWorktree,
+        SearchBranches,
+        NewStash,
+        OpenReflog,
+        OpenRepoHealth,
+        MinimizeWindow,
+        ZoomWindow,
+        PrevTab,
+        NextTab,
+    ]
+);
 
 fn main() {
     handle_internal_editor_if_requested();
@@ -31,12 +73,84 @@ fn main() {
         cx.on_action(|_: &Quit, cx: &mut App| {
             cx.quit();
         });
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.set_menus(vec![Menu::new("MyGit").items(vec![
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Quit MyGit", Quit),
-        ])]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-o", OpenRepo, None),
+            KeyBinding::new("cmd-r", RefreshRepo, None),
+            KeyBinding::new("cmd-k", OpenCommandPalette, None),
+            KeyBinding::new("cmd-1", SwitchLocalChanges, None),
+            KeyBinding::new("cmd-2", SwitchBranchDiff, None),
+            KeyBinding::new("cmd-3", SwitchCommits, None),
+            KeyBinding::new("cmd-m", MinimizeWindow, None),
+            KeyBinding::new("f7", NextDiffHunk, None),
+            KeyBinding::new("shift-f7", PrevDiffHunk, None),
+        ]);
+        cx.set_menus(vec![
+            Menu::new("MyGit").items(vec![
+                MenuItem::submenu(Menu::new("外观主题").items(vec![
+                    MenuItem::action("柔纸浅色 (暖白护眼)", ThemeSoftPaper),
+                    MenuItem::action("青瓷护眼 (柔绿舒缓)", ThemeSageMist),
+                    MenuItem::action("清澈浅色 (极简白)", ThemeClassicLight),
+                    MenuItem::separator(),
+                    MenuItem::action("暮色柔灰 (低对比蓝灰)", ThemeNordMist),
+                    MenuItem::action("暖棕护眼 (低蓝光夜读)", ThemeWarmDusk),
+                    MenuItem::action("深邃暗夜 (经典深色)", ThemeClassicDark),
+                ])),
+                MenuItem::action("快速切换深浅色主题", ToggleTheme),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("退出 MyGit", Quit),
+            ]),
+            Menu::new("文件").items(vec![
+                MenuItem::action("打开仓库 / Worktree…", OpenRepo),
+                MenuItem::action("关闭当前 Tab", CloseActiveTab),
+                MenuItem::separator(),
+                MenuItem::action("刷新当前仓库", RefreshRepo),
+                MenuItem::separator(),
+                MenuItem::action("在终端中打开当前仓库", OpenInTerminal),
+                MenuItem::action("在 Finder 中显示当前仓库", RevealInFinder),
+            ]),
+            Menu::new("编辑").items(vec![
+                MenuItem::action("在 Diff 中搜索…", FindInDiff),
+                MenuItem::action("下一处 Diff Hunk", NextDiffHunk),
+                MenuItem::action("上一处 Diff Hunk", PrevDiffHunk),
+                MenuItem::separator(),
+                MenuItem::action("复制选中 Diff 行", CopyDiffSelection),
+                MenuItem::action("复制全部 Diff 内容", CopyDiffAll),
+            ]),
+            Menu::new("视图").items(vec![
+                MenuItem::action("Local Changes", SwitchLocalChanges),
+                MenuItem::action("Branch Diff", SwitchBranchDiff),
+                MenuItem::action("Commits", SwitchCommits),
+                MenuItem::separator(),
+                MenuItem::action("切换 Inline / Split Diff", ToggleDiffSplit),
+                MenuItem::action("忽略空白差异 (-w)", ToggleIgnoreWhitespace),
+                MenuItem::action("切换完整上下文全览", ToggleFullContext),
+                MenuItem::separator(),
+                MenuItem::action("显示 / 隐藏 Git 命令日志", ToggleLogDrawer),
+                MenuItem::action("命令面板…", OpenCommandPalette),
+            ]),
+            Menu::new("仓库").items(vec![
+                MenuItem::action("Fetch All & Prune", FetchPruneAll),
+                MenuItem::action("Pull --rebase", PullRebase),
+                MenuItem::separator(),
+                MenuItem::action("新建分支…", NewBranch),
+                MenuItem::action("新建 Worktree…", NewWorktree),
+                MenuItem::action("搜索分支…", SearchBranches),
+                MenuItem::separator(),
+                MenuItem::action("Stash 当前改动…", NewStash),
+                MenuItem::action("Reflog / 撤销操作…", OpenReflog),
+                MenuItem::action("超大仓库性能体检…", OpenRepoHealth),
+            ]),
+            Menu::new("窗口").items(vec![
+                MenuItem::action("最小化", MinimizeWindow),
+                MenuItem::action("缩放 / 最大化", ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("上一个 Tab", PrevTab),
+                MenuItem::action("下一个 Tab", NextTab),
+            ]),
+        ]);
 
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let open_task = cx.open_window(

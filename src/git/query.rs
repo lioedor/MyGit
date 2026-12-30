@@ -30,8 +30,28 @@ pub fn discover_repo_root(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(out.stdout.trim()))
 }
 
-/// Resolves the gitdir (works accurately for both main repos and linked worktrees).
+/// Resolves the gitdir quickly via `.git` filesystem lookup (0 subprocesses), falling back to `git rev-parse --git-dir`.
 pub fn resolve_git_dir(runner: &GitRunner) -> Option<PathBuf> {
+    let dot_git = runner.repo_path().join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        if let Ok(content) = fs::read_to_string(&dot_git) {
+            if let Some(rest) = content
+                .lines()
+                .next()
+                .and_then(|l| l.trim().strip_prefix("gitdir:"))
+            {
+                let raw = PathBuf::from(rest.trim());
+                return Some(if raw.is_absolute() {
+                    raw
+                } else {
+                    runner.repo_path().join(raw)
+                });
+            }
+        }
+    }
     let out = runner.run_readonly(&["rev-parse", "--git-dir"]).ok()?;
     if !out.success() {
         return None;
@@ -69,13 +89,15 @@ pub fn detect_default_baseline(runner: &GitRunner, branches: &BranchList) -> Opt
     branches.remote.first().map(|b| b.name.clone())
 }
 
-/// Loads working tree status, active rebase/cherry-pick state, and huge-repo health indicators.
-pub fn load_status(runner: &GitRunner) -> Result<StatusSnapshot> {
+/// Fast critical-path status query for huge repos: runs ONLY a single `git status` command
+/// with `--untracked-files=normal` (avoids recursing into huge untracked build directories)
+/// and checks `.git` operation markers directly on disk without extra `git config` spawns.
+pub fn load_status_fast(runner: &GitRunner) -> Result<StatusSnapshot> {
     let out = runner.run_readonly(&[
         "status",
         "--porcelain=v2",
         "--branch",
-        "--untracked-files=all",
+        "--untracked-files=normal",
     ])?;
     if !out.success() {
         bail!("git status failed: {}", out.combined_error());
@@ -84,7 +106,6 @@ pub fn load_status(runner: &GitRunner) -> Result<StatusSnapshot> {
     let parsed = parse_status_v2(&out.stdout);
     let git_dir = resolve_git_dir(runner);
     let operation = git_dir.as_deref().and_then(detect_operation_state);
-    let health = detect_repo_health(runner, git_dir.as_deref());
 
     Ok(StatusSnapshot {
         head_branch: parsed.head_branch,
@@ -96,8 +117,17 @@ pub fn load_status(runner: &GitRunner) -> Result<StatusSnapshot> {
         staged: parsed.staged,
         unstaged: parsed.unstaged,
         operation,
-        health,
+        health: RepoHealth::default(),
     })
+}
+
+/// Loads working tree status, active rebase/cherry-pick state, and huge-repo health indicators.
+#[cfg(test)]
+pub fn load_status(runner: &GitRunner) -> Result<StatusSnapshot> {
+    let mut snap = load_status_fast(runner)?;
+    let git_dir = resolve_git_dir(runner);
+    snap.health = detect_repo_health(runner, git_dir.as_deref());
+    Ok(snap)
 }
 
 fn detect_operation_state(git_dir: &Path) -> Option<OperationState> {
@@ -165,7 +195,7 @@ fn detect_operation_state(git_dir: &Path) -> Option<OperationState> {
     None
 }
 
-fn detect_repo_health(runner: &GitRunner, git_dir: Option<&Path>) -> RepoHealth {
+pub fn detect_repo_health(runner: &GitRunner, git_dir: Option<&Path>) -> RepoHealth {
     let fsmonitor_enabled = runner
         .run_readonly(&["config", "--bool", "--get", "core.fsmonitor"])
         .ok()
@@ -208,21 +238,24 @@ pub fn load_commit_stack(
     baseline_ref: Option<&str>,
     baseline_limit: usize,
 ) -> Result<(Vec<CommitInfo>, Vec<CommitInfo>, bool)> {
-    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%D";
+    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cd%x1f%D";
+    const DATE_FMT: &str = "--date=format:%Y-%m-%d %H:%M";
     let fetch_limit = baseline_limit.saturating_add(1).to_string();
 
     if let Some(base) = baseline_ref {
         let verify = runner.run_readonly(&["rev-parse", "--verify", "--quiet", base])?;
         if verify.success() {
             let range = format!("{base}..HEAD");
-            let local_out = runner.run_readonly(&["log", FMT, "-n", "100", &range])?;
+            let local_out =
+                runner.run_readonly(&["log", DATE_FMT, FMT, "-n", "100", &range])?;
             let local_commits = if local_out.success() {
                 parse_log_lines(&local_out.stdout, true)
             } else {
                 Vec::new()
             };
 
-            let base_out = runner.run_readonly(&["log", FMT, "-n", &fetch_limit, base])?;
+            let base_out =
+                runner.run_readonly(&["log", DATE_FMT, FMT, "-n", &fetch_limit, base])?;
             let mut baseline_commits = if base_out.success() {
                 parse_log_lines(&base_out.stdout, false)
             } else {
@@ -235,7 +268,7 @@ pub fn load_commit_stack(
         }
     }
 
-    let head_out = runner.run_readonly(&["log", FMT, "-n", &fetch_limit, "HEAD"])?;
+    let head_out = runner.run_readonly(&["log", DATE_FMT, FMT, "-n", &fetch_limit, "HEAD"])?;
     let mut commits = if head_out.success() {
         parse_log_lines(&head_out.stdout, true)
     } else {
@@ -326,9 +359,10 @@ pub fn load_ref_commits(
     ref_name: &str,
     limit: usize,
 ) -> Result<Vec<CommitInfo>> {
-    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%D";
+    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cd%x1f%D";
+    const DATE_FMT: &str = "--date=format:%Y-%m-%d %H:%M";
     let limit_str = limit.to_string();
-    let out = runner.run_readonly(&["log", FMT, "-n", &limit_str, ref_name])?;
+    let out = runner.run_readonly(&["log", DATE_FMT, FMT, "-n", &limit_str, ref_name])?;
     if !out.success() {
         bail!("git log {ref_name} failed: {}", out.combined_error());
     }
@@ -475,11 +509,23 @@ pub fn load_branch_diff_files(
     working_tree_paths: &HashSet<String>,
 ) -> Result<Vec<BranchDiffFile>> {
     let range = resolve_branch_diff_range(runner, compare_ref, include_working_tree)?;
-    let ns = runner.run_readonly(&["diff", "--name-status", &range])?;
+    let (ns_res, num_res) = std::thread::scope(|s| {
+        let r1 = runner.clone();
+        let r2 = runner.clone();
+        let rng1 = range.as_str();
+        let rng2 = range.as_str();
+        let h1 = s.spawn(move || r1.run_readonly(&["diff", "--name-status", rng1]));
+        let h2 = s.spawn(move || r2.run_readonly(&["diff", "--numstat", rng2]));
+        (
+            h1.join().expect("diff --name-status thread panicked"),
+            h2.join().expect("diff --numstat thread panicked"),
+        )
+    });
+    let ns = ns_res?;
     if !ns.success() {
         bail!("git diff --name-status {range} failed: {}", ns.combined_error());
     }
-    let num = runner.run_readonly(&["diff", "--numstat", &range])?;
+    let num = num_res?;
     let stats = parse_numstat_and_status(&ns.stdout, &num.stdout);
     Ok(stats
         .into_iter()
@@ -528,21 +574,28 @@ fn resolve_branch_diff_range(
     }
 }
 
-/// Loads local and remote branch metadata sorted by most recent committer date.
+/// Loads local and remote branch metadata sorted by most recent committer date (in parallel).
 pub fn load_branches(runner: &GitRunner) -> Result<BranchList> {
     const FMT: &str = "%(refname:short)%09%(HEAD)%09%(upstream:short)%09%(objectname:short)";
-    let local_out = runner.run_readonly(&[
-        "for-each-ref",
-        "--sort=-committerdate",
-        &format!("--format={FMT}"),
-        "refs/heads",
-    ])?;
-    let remote_out = runner.run_readonly(&[
-        "for-each-ref",
-        "--sort=-committerdate",
-        &format!("--format={FMT}"),
-        "refs/remotes",
-    ])?;
+    let fmt_arg = format!("--format={FMT}");
+    let (local_res, remote_res) = std::thread::scope(|s| {
+        let r1 = runner.clone();
+        let r2 = runner.clone();
+        let f1 = fmt_arg.as_str();
+        let f2 = fmt_arg.as_str();
+        let h1 = s.spawn(move || {
+            r1.run_readonly(&["for-each-ref", "--sort=-committerdate", f1, "refs/heads"])
+        });
+        let h2 = s.spawn(move || {
+            r2.run_readonly(&["for-each-ref", "--sort=-committerdate", f2, "refs/remotes"])
+        });
+        (
+            h1.join().expect("local branches thread panicked"),
+            h2.join().expect("remote branches thread panicked"),
+        )
+    });
+    let local_out = local_res?;
+    let remote_out = remote_res?;
 
     let parse_refs = |raw: &str, kind: BranchKind| -> Vec<BranchInfo> {
         raw.lines()
@@ -590,7 +643,12 @@ pub fn load_worktrees(runner: &GitRunner) -> Result<Vec<WorktreeInfo>> {
 
 /// Loads repository stash entries.
 pub fn load_stashes(runner: &GitRunner) -> Result<Vec<StashEntry>> {
-    let out = runner.run_readonly(&["stash", "list", "--format=%gd%x1f%cr%x1f%gs"])?;
+    let out = runner.run_readonly(&[
+        "stash",
+        "list",
+        "--date=format:%Y-%m-%d %H:%M",
+        "--format=%gd%x1f%cd%x1f%gs",
+    ])?;
     if !out.success() {
         return Ok(Vec::new());
     }
@@ -642,7 +700,8 @@ pub fn load_other_branch_commits(
         "HEAD",
         "-n",
         &limit_str,
-        "--format=%h%x1f%D%x1f%s%x1f%an%x1f%cr",
+        "--date=format:%Y-%m-%d %H:%M",
+        "--format=%h%x1f%D%x1f%s%x1f%an%x1f%cd",
     ])?;
     if !out.success() {
         return Ok(Vec::new());
@@ -672,9 +731,10 @@ pub fn load_file_history(
     file_path: &str,
     limit: usize,
 ) -> Result<Vec<CommitInfo>> {
-    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%D";
+    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cd%x1f%D";
+    const DATE_FMT: &str = "--date=format:%Y-%m-%d %H:%M";
     let lim = limit.to_string();
-    let out = runner.run_readonly(&["log", "--follow", FMT, "-n", &lim, "--", file_path])?;
+    let out = runner.run_readonly(&["log", "--follow", DATE_FMT, FMT, "-n", &lim, "--", file_path])?;
     if !out.success() {
         bail!("git log --follow failed: {}", out.combined_error());
     }
@@ -755,7 +815,8 @@ pub fn load_reflog(runner: &GitRunner, limit: usize) -> Result<Vec<ReflogEntry>>
         "reflog",
         "-n",
         &lim,
-        "--format=%H%x1f%h%x1f%gd%x1f%gs%x1f%cr",
+        "--date=format:%Y-%m-%d %H:%M",
+        "--format=%H%x1f%h%x1f%gd%x1f%gs%x1f%cd",
     ])?;
     if !out.success() {
         bail!("git reflog failed: {}", out.combined_error());
@@ -792,7 +853,8 @@ pub fn search_repo_commits(
     kind: RepoSearchKind,
     limit: usize,
 ) -> Result<Vec<CommitInfo>> {
-    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%D";
+    const FMT: &str = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cd%x1f%D";
+    const DATE_FMT: &str = "--date=format:%Y-%m-%d %H:%M";
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());
@@ -802,16 +864,16 @@ pub fn search_repo_commits(
     match kind {
         RepoSearchKind::Message => {
             let grep_arg = format!("--grep={q}");
-            let out = runner.run_readonly(&["log", FMT, "-i", &grep_arg, "-n", &lim])?;
+            let out = runner.run_readonly(&["log", DATE_FMT, FMT, "-i", &grep_arg, "-n", &lim])?;
             Ok(parse_log_lines(&out.stdout, false))
         }
         RepoSearchKind::Author => {
             let author_arg = format!("--author={q}");
-            let out = runner.run_readonly(&["log", FMT, "-i", &author_arg, "-n", &lim])?;
+            let out = runner.run_readonly(&["log", DATE_FMT, FMT, "-i", &author_arg, "-n", &lim])?;
             Ok(parse_log_lines(&out.stdout, false))
         }
         RepoSearchKind::Sha => {
-            let out = runner.run_readonly(&["log", FMT, "-n", "1", q])?;
+            let out = runner.run_readonly(&["log", DATE_FMT, FMT, "-n", "1", q])?;
             if out.success() {
                 Ok(parse_log_lines(&out.stdout, false))
             } else {
@@ -820,7 +882,7 @@ pub fn search_repo_commits(
         }
         RepoSearchKind::Content => {
             let pickaxe = format!("-S{q}");
-            let out = runner.run_readonly(&["log", FMT, &pickaxe, "-n", &lim])?;
+            let out = runner.run_readonly(&["log", DATE_FMT, FMT, &pickaxe, "-n", &lim])?;
             Ok(parse_log_lines(&out.stdout, false))
         }
         RepoSearchKind::All => {
@@ -828,7 +890,7 @@ pub fn search_repo_commits(
             let mut seen = HashSet::new();
             // If looks like hex SHA prefix (>= 4 chars), try direct lookup first
             if q.len() >= 4 && q.chars().all(|c| c.is_ascii_hexdigit()) {
-                if let Ok(o) = runner.run_readonly(&["log", FMT, "-n", "1", q]) {
+                if let Ok(o) = runner.run_readonly(&["log", DATE_FMT, FMT, "-n", "1", q]) {
                     if o.success() {
                         for c in parse_log_lines(&o.stdout, false) {
                             if seen.insert(c.sha.clone()) {
@@ -839,7 +901,8 @@ pub fn search_repo_commits(
                 }
             }
             let grep_arg = format!("--grep={q}");
-            if let Ok(o) = runner.run_readonly(&["log", FMT, "-i", &grep_arg, "-n", &lim]) {
+            if let Ok(o) = runner.run_readonly(&["log", DATE_FMT, FMT, "-i", &grep_arg, "-n", &lim])
+            {
                 for c in parse_log_lines(&o.stdout, false) {
                     if seen.insert(c.sha.clone()) {
                         merged.push(c);
@@ -847,7 +910,9 @@ pub fn search_repo_commits(
                 }
             }
             let author_arg = format!("--author={q}");
-            if let Ok(o) = runner.run_readonly(&["log", FMT, "-i", &author_arg, "-n", &lim]) {
+            if let Ok(o) =
+                runner.run_readonly(&["log", DATE_FMT, FMT, "-i", &author_arg, "-n", &lim])
+            {
                 for c in parse_log_lines(&o.stdout, false) {
                     if seen.insert(c.sha.clone()) {
                         merged.push(c);

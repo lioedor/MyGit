@@ -21,6 +21,7 @@ pub fn render_branch_diff_view(
     diff_search: DiffSearchView<'_>,
     focused_input: Option<InlineInputTarget>,
     diff_scroll: &UniformListScrollHandle,
+    diff_hscroll_x: f32,
     cx: &mut Context<MyGitApp>,
 ) -> impl IntoElement {
     let compare_label = tab.effective_compare_label();
@@ -391,6 +392,7 @@ pub fn render_branch_diff_view(
         DiffActionMode::ReadOnly,
         &tab.readonly_selected_lines,
         diff_scroll,
+        diff_hscroll_x,
         range_extra,
         "选择左侧文件查看汇总 Diff",
         cx,
