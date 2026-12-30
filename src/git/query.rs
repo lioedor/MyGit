@@ -11,9 +11,9 @@ use crate::git::parser::{
 use crate::git::runner::GitRunner;
 use crate::git::types::{
     BlameLine, BranchDiffFile, BranchInfo, BranchKind, BranchList, CommitDetailMeta,
-    CommitFileStat, CommitInfo, ConflictFileData, DiffOptions, DiffResult, OperationKind,
-    OperationState, ReflogEntry, RepoHealth, RepoSearchKind, StashEntry, StatusSnapshot,
-    WorktreeInfo,
+    CommitFileStat, CommitInfo, ConflictFileData, DiffOptions, DiffResult, InteractiveRebaseAction,
+    InteractiveRebaseEntry, OperationKind, OperationState, ReflogEntry, RepoHealth, RepoSearchKind,
+    StashEntry, StatusSnapshot, WorktreeInfo,
 };
 
 /// Resolves the canonical toplevel working tree path for any path inside a Git repo/worktree.
@@ -923,4 +923,81 @@ pub fn search_repo_commits(
             Ok(merged)
         }
     }
+}
+
+/// Loads `(base_label, base_target, entries)` for Fork-style Interactive Rebase starting from
+/// any ancestor commit `target_sha` (inclusive, oldest -> newest up to `HEAD`).
+pub fn load_rebase_entries_from_commit(
+    runner: &GitRunner,
+    target_sha: &str,
+    short_sha: &str,
+) -> Result<(String, String, Vec<InteractiveRebaseEntry>)> {
+    let anc = runner.run_readonly(&["merge-base", "--is-ancestor", target_sha, "HEAD"])?;
+    if !anc.success() {
+        bail!("提交 {short_sha} 不在当前分支历史中，无法执行 Interactive Rebase");
+    }
+
+    let parent_spec = format!("{target_sha}^");
+    let parent_out = runner.run_readonly(&["rev-parse", "--verify", "--quiet", &parent_spec])?;
+    let (base_label, base_target, range_args): (String, String, Vec<String>) =
+        if parent_out.success() && !parent_out.stdout.trim().is_empty() {
+            let parent_sha = parent_out.stdout.trim().to_string();
+            let range = format!("{parent_sha}..HEAD");
+            (
+                format!("{short_sha}^"),
+                parent_sha,
+                vec![
+                    "log".to_string(),
+                    "--reverse".to_string(),
+                    "--format=%H%x1f%h%x1f%s".to_string(),
+                    "-n".to_string(),
+                    "100".to_string(),
+                    range,
+                ],
+            )
+        } else {
+            (
+                "--root".to_string(),
+                "--root".to_string(),
+                vec![
+                    "log".to_string(),
+                    "--reverse".to_string(),
+                    "--format=%H%x1f%h%x1f%s".to_string(),
+                    "-n".to_string(),
+                    "100".to_string(),
+                    "HEAD".to_string(),
+                ],
+            )
+        };
+
+    let arg_refs: Vec<&str> = range_args.iter().map(String::as_str).collect();
+    let out = runner.run_readonly(&arg_refs)?;
+    if !out.success() {
+        bail!("加载 Interactive Rebase 提交列表失败: {}", out.combined_error());
+    }
+    let entries: Vec<InteractiveRebaseEntry> = out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            let mut p = line.splitn(3, '\x1f');
+            let sha = p.next()?.trim().to_string();
+            let s_sha = p.next()?.trim().to_string();
+            let title = p.next().unwrap_or("").trim().to_string();
+            if sha.is_empty() {
+                None
+            } else {
+                Some(InteractiveRebaseEntry {
+                    sha,
+                    short_sha: s_sha,
+                    title,
+                    action: InteractiveRebaseAction::Pick,
+                    custom_message: None,
+                })
+            }
+        })
+        .collect();
+    if entries.is_empty() {
+        bail!("没有可编排的提交");
+    }
+    Ok((base_label, base_target, entries))
 }

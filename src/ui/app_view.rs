@@ -26,8 +26,9 @@ use crate::git::query::{
     discover_repo_root, load_branch_diff_file_content, load_branch_diff_files,
     load_commit_detail_meta, load_commit_file_diff, load_commit_files,
     load_compare_commits_file_diff, load_compare_commits_files, load_conflict_file,
-    load_file_blame, load_file_history, load_other_branch_commits, load_ref_commits, load_reflog,
-    load_stash_file_diff, load_stash_files, load_working_file_diff, search_repo_commits,
+    load_file_blame, load_file_history, load_other_branch_commits, load_rebase_entries_from_commit,
+    load_ref_commits, load_reflog, load_stash_file_diff, load_stash_files, load_working_file_diff,
+    search_repo_commits,
 };
 use crate::git::rebase_seq::{
     drop_commits, execute_interactive_rebase_plan, reorder_commit, reword_commit, squash_commits,
@@ -106,6 +107,7 @@ pub enum MenuAction {
     MergeBranch(String, bool),
     RebaseOnto(String),
     OpenInteractiveRebase(Option<String>),
+    OpenInteractiveRebaseFromCommit(String, String),
     PushBranch(String),
     CheckoutBranch(String),
     TogglePinBranch(BranchKind, String),
@@ -2182,6 +2184,46 @@ impl MyGitApp {
         cx.notify();
     }
 
+    /// Fork-style Interactive Rebase starting from ANY historical commit on the current branch
+    /// (works even when all commits are already pushed / `local_commits` is empty).
+    pub fn open_interactive_rebase_from_commit(
+        &mut self,
+        target_sha: String,
+        short_sha: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let repo_path = tab.repo_path.clone();
+        let sink = self.log_sink.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let runner = GitRunner::new(&repo_path, Some(sink));
+                    load_rebase_entries_from_commit(&runner, &target_sha, &short_sha)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok((base_label, base_target, entries)) => {
+                    app.modal = Some(ActiveModal::InteractiveRebase {
+                        base_label,
+                        base_target,
+                        entries,
+                        selected_idx: 0,
+                        editing_message: false,
+                        message_field: TextField::default(),
+                    });
+                    cx.notify();
+                }
+                Err(e) => app.show_toast(e, true, cx),
+            });
+        })
+        .detach();
+    }
+
     pub fn irebase_select(&mut self, idx: usize, edit_msg: bool, cx: &mut Context<Self>) {
         if let Some(ActiveModal::InteractiveRebase {
             selected_idx,
@@ -3066,6 +3108,20 @@ impl MyGitApp {
             items.push(ContextMenuItem::Separator);
         }
 
+        if !all_local && tab.viewing_branch.is_none() {
+            items.push(ContextMenuItem::Item {
+                label: format!("Interactive Rebase 从 {} 起批量编排…", c.short_sha),
+                shortcut: None,
+                danger: false,
+                disabled: false,
+                action: MenuAction::OpenInteractiveRebaseFromCommit(
+                    c.sha.clone(),
+                    c.short_sha.clone(),
+                ),
+            });
+            items.push(ContextMenuItem::Separator);
+        }
+
         if !c.is_local {
             items.push(ContextMenuItem::Item {
                 label: format!("Rebase 当前分支 onto {}", c.short_sha),
@@ -3660,6 +3716,9 @@ impl MyGitApp {
             MenuAction::RebaseOnto(r) => self.action_rebase_onto(r, cx),
             MenuAction::OpenInteractiveRebase(onto) => {
                 self.open_interactive_rebase_modal(onto, cx)
+            }
+            MenuAction::OpenInteractiveRebaseFromCommit(sha, short) => {
+                self.open_interactive_rebase_from_commit(sha, short, cx)
             }
             MenuAction::PushBranch(b) => {
                 self.prompt_confirm(
